@@ -2083,10 +2083,28 @@ def _noter_fournisseur_texte(
     )
 
 
-async def generer_script(source_texte: str, fournisseur: str = "auto") -> tuple[dict[str, str], ResultatTexte]:
-    """Rédige le script (hook, corps, thème visuel) avec le fournisseur choisi."""
+async def generer_script(
+    source_texte: str, fournisseur: str = "auto", contexte_sujet: str = ""
+) -> tuple[dict[str, str], ResultatTexte]:
+    """Rédige le script (hook, corps, thème visuel) avec le fournisseur choisi.
+
+    `contexte_sujet` (sujet visuel / noms de recherche) est injecté dans le prompt
+    quand il est connu : le script DOIT alors parler du sujet réel qui sera filmé,
+    pour rester cohérent avec les sources trouvées (sinon le contrôle de pertinence
+    stricte rejette tous les plans).
+    """
+    if contexte_sujet:
+        user = (
+            f"{source_texte}\n\n"
+            "SUJET VISUEL RECHERCHÉ — les vidéos trouvées montrent EXACTEMENT cela. "
+            "Le script DOIT parler de ce sujet concret (mêmes objets/marques/modèles), "
+            "jamais d'objets différents ou inventés. Utilise ce sujet comme référence "
+            f"principale : {contexte_sujet}"
+        )
+    else:
+        user = source_texte
     resultat = await appel_texte_fournisseur(
-        system=PROMPT_SCRIPT, user=source_texte, temperature=0.8,
+        system=PROMPT_SCRIPT, user=user, temperature=0.8,
         json_mode=True, fournisseur=fournisseur,
     )
     script = _parser_json(resultat.texte)
@@ -4074,6 +4092,28 @@ async def _produire_rst(
                 ),
                 sujet=sujet,
             )
+
+        # Le sujet visuel est maintenant connu (branche capture ou repli texte) :
+        # régénère le script en injectant le sujet réel, pour que le script parle
+        # de ce qui sera réellement filmé. Sans cela, le script invente des objets
+        # différents des sources trouvées, et le contrôle de pertinence stricte
+        # rejette tous les plans (« aucune scène assez pertinente »).
+        parties_sujet: list[str] = []
+        pieces_sujet = [
+            str(sujet.get(cle) or "").strip()
+            for cle in ("marque", "modele", "sujet", "action")
+        ]
+        if any(pieces_sujet):
+            parties_sujet.append("sujet visuel : " + " / ".join(p for p in pieces_sujet if p))
+        if noms:
+            parties_sujet.append("noms de recherche : " + ", ".join(noms))
+        contexte_sujet = " ; ".join(parties_sujet)
+        if contexte_sujet:
+            script, resultat_texte = await generer_script(
+                legende, requete.fournisseur, contexte_sujet=contexte_sujet
+            )
+            _noter_fournisseur_texte(contexte, resultat_texte)
+            contexte.update(script=script)
 
         requetes_reelles: list[str] = []
         candidats: dict[str, dict] = {}
