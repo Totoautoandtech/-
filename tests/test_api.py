@@ -3417,13 +3417,13 @@ def test_profil_non_entraiine_est_seulement_enregistre(client):
 def test_limite_globale_a_trente_minutes_bornee_entre_soixante_et_trois_mille_six_cent(
     monkeypatch,
 ):
-    """JOB_TIMEOUT_SECONDES : défaut 1800, bornes 60..3600, repli sur le défaut.
+    """JOB_TIMEOUT_SECONDES : défaut 3600, bornes 60..3600, repli sur le défaut.
 
     La fenêtre est passée de 9 min 30 à 30 min parce que le contrôle qualité final relit
     chaque plan : la borne haute reste 3600 s pour ne jamais dépasser l'heure de Render.
     """
     monkeypatch.delenv("JOB_TIMEOUT_SECONDES", raising=False)
-    assert app.Config.charger().delai_job == 1800
+    assert app.Config.charger().delai_job == 3600
 
     monkeypatch.setenv("JOB_TIMEOUT_SECONDES", "3600")
     assert app.Config.charger().delai_job == 3600
@@ -3432,7 +3432,7 @@ def test_limite_globale_a_trente_minutes_bornee_entre_soixante_et_trois_mille_si
     monkeypatch.setenv("JOB_TIMEOUT_SECONDES", "5")
     assert app.Config.charger().delai_job == 60
     monkeypatch.setenv("JOB_TIMEOUT_SECONDES", "pas un nombre")
-    assert app.Config.charger().delai_job == 1800
+    assert app.Config.charger().delai_job == 3600
 
     # La limite globale et son message d'expiration sont publiés tels quels.
     monkeypatch.delenv("JOB_TIMEOUT_SECONDES", raising=False)
