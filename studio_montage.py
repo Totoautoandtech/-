@@ -1517,10 +1517,22 @@ async def _verifier_lot_conformite(
                 f"contrôle qualité final illisible : {exc or type(exc).__name__}"
             ]
             continue
-        raisons = [motif for cle, motif in MOTIFS_VERIFICATION if analyse.get(cle)]
-        raisons.extend(str(r).strip() for r in analyse.get("raisons") or [] if str(r).strip())
+        # action_absente est un signal SOUPLE (voir verifier_conformite_extrait) :
+        # la conformité est décidée par les drapeaux bloquants seuls.
+        bloquants = [
+            motif for cle, motif in MOTIFS_VERIFICATION
+            if cle != "action_absente" and analyse.get(cle)
+        ]
+        raisons = list(bloquants)
+        raisons.extend(
+            str(r).strip() for r in (analyse.get("raisons") or []) if str(r).strip()
+        )
+        if analyse.get("action_absente") and not analyse.get("hors_sujet"):
+            raisons.append(
+                "action attendue non visible — signal non bloquant (sujet présent)"
+            )
         verdict["raisons"] = raisons
-        verdict["conforme"] = bool(analyse.get("conforme")) and not raisons
+        verdict["conforme"] = not bloquants
 
 
 def _retirer_scenes_du_plan(
