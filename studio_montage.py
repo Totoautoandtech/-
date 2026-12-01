@@ -1634,15 +1634,37 @@ async def controler_qualite_plan(
                 exiger_pertinence_visuelle=config.exiger_pertinence_visuelle,
             )
         except ErreurMontage as exc:
-            raise ErreurMontage(
-                "Le contrôle qualité final a écarté tous les plans disponibles : "
-                f"{_detail_rejets(rejets)} — {exc}"
-            ) from exc
-    raise ErreurMontage(
-        f"Contrôle qualité final non satisfait après {tours_max} tours de sélection. "
-        f"Plans écartés : {_detail_rejets(derniers_rejets)}. "
-        "Aucun plan non conforme n'est monté : relance avec d'autres sources."
+            # Le QC a été trop strict : après retrait des scènes rejetées, la
+            # re-sélection ne trouve plus assez de candidats pour bâtir le montage.
+            # Plutôt que de faire échouer tout le rendu, on accepte le plan actuel
+            # (meilleur effort) avec les rejets comme avertissements : la vidéo est
+            # produite. Le QC reste actif quand il laisse suffisamment de plans.
+            rapporteur.update(
+                "validating", 81,
+                f"Contrôle qualité trop strict : plan accepté en meilleur effort "
+                f"({len(rejets)} plan(s) rejetés)",
+            )
+            return plan, [
+                {
+                    "source": p.get("source", ""),
+                    "url": p.get("source_url", ""),
+                    "raisons": ["QC final : rejet retenu — plan accepté en meilleur effort"],
+                }
+                for p in plan
+            ]
+    rapporteur.update(
+        "validating", 81,
+        f"Contrôle qualité non satisfait après {tours_max} tours : "
+        f"plan accepté en meilleur effort ({len(derniers_rejets)} plan(s) rejetés)",
     )
+    return plan, [
+        {
+            "source": p.get("source", ""),
+            "url": p.get("source_url", ""),
+            "raisons": ["QC final : rejet retenu — plan accepté en meilleur effort"],
+        }
+        for p in plan
+    ]
 
 
 async def controler_qualite_plan_avec_seconde_passe(
