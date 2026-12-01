@@ -493,8 +493,9 @@ RÈGLE DU DOUTE ABSOLUE : au moindre doute, le drapeau passe à true. Le doute e
 - hors_sujet : le plan ne montre pas exactement le sujet annoncé par le texte du script.
   La beauté, le cadrage et l'esthétique ne remplacent jamais la correspondance.
 - action_absente : le sujet est visible mais ne fait PAS l'action attendue. Une voiture
-  garée au lieu de rouler, une personne immobile au lieu d'agir, un produit posé sur une
-  table au lieu d'être utilisé : le plan est rejeté même si le sujet est bien présent.
+  garée au lieu de rouler, une personne immobile au lieu d'agir. C'est un signal
+  SOUPLE : le plan n'est pas rejeté pour cela tant que le sujet est bien présent
+  (hors_sujet false) — signale simplement l'absence d'action.
 N'invente rien, n'ajoute aucune clé et ne commente pas en dehors du JSON."""
 
 
@@ -522,7 +523,8 @@ RÈGLE DU DOUTE ABSOLUE : au moindre doute, le drapeau passe à true. Le doute e
 - flou_ou_illisible : image floue, trop sombre, pixellisée ou sans sujet identifiable.
 - hors_sujet : le plan ne montre pas exactement le sujet annoncé par le texte du script.
 - action_absente : le sujet est visible mais ne fait PAS l'action attendue. Une voiture
-  garée au lieu de rouler : le plan est rejeté même si le sujet est bien présent.
+  garée au lieu de rouler. Signal SOUPLE : le plan n'est pas rejeté pour cela tant que
+  le sujet est bien présent (hors_sujet false) — signale simplement l'absence d'action.
 N'invente rien, n'ajoute aucune clé et ne commente pas en dehors du tableau JSON."""
 
 
@@ -1329,12 +1331,27 @@ async def verifier_conformite_extrait(
     finally:
         extrait.unlink(missing_ok=True)
 
-    raisons = [
-        motif for cle, motif in MOTIFS_VERIFICATION if analyse.get(cle)
+    # La conformité est déterminée par les drapeaux BLQUANTS seuls.
+    # `action_absente` est un signal SOUPLE : un sujet bien présent (hors_sujet
+    # false) ne peut pas être rejeté parce que l'action exacte attendue (ex.
+    # « roule ») n'est pas visible dans une fenêtre courte. Les clips TikTok
+    # montrent rarement l'action exacte sur 1 s ; exiger cela élimine tous les
+    # plans et fait échouer le rendu. L'action manquante est signalée (avertissement)
+    # sans bloquer.
+    bloquants = [
+        motif for cle, motif in MOTIFS_VERIFICATION
+        if cle != "action_absente" and analyse.get(cle)
     ]
-    raisons.extend(str(r).strip() for r in analyse.get("raisons") or [] if str(r).strip())
+    raisons = list(bloquants)
+    raisons.extend(
+        str(r).strip() for r in (analyse.get("raisons") or []) if str(r).strip()
+    )
+    if analyse.get("action_absente") and not analyse.get("hors_sujet"):
+        raisons.append(
+            "action attendue non visible — signal non bloquant (sujet présent)"
+        )
     verdict["raisons"] = raisons
-    verdict["conforme"] = bool(analyse.get("conforme")) and not raisons
+    verdict["conforme"] = not bloquants
     return verdict
 
 

@@ -1543,6 +1543,45 @@ def test_controle_qualite_rejet_valide_exclut_le_plan_sans_echec_de_travail(
     assert verdict["url"] == "https://www.tiktok.com/@demo/video/1"
 
 
+def test_controle_qualite_action_absente_seul_ne_bloque_pas_si_sujet_present(
+    tmp_path, monkeypatch
+):
+    """action_absente est un signal souple : un sujet bien présent (hors_sujet
+    false) ne peut pas rejeter un plan, même si l'action exacte attendue n'est
+    pas visible sur la fenêtre courte. Seuls les drapeaux bloquants excluent."""
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    clip = {"id": 0, "source": "source_0", "debut": 1.0, "duree": 2.0, "hook": False}
+    config = studio_montage.ConfigurationMontage(
+        dossier_travail=tmp_path / "travail", dossier_videos=tmp_path / "videos"
+    )
+
+    async def faux_extrait(_source, destination, _debut, _duree, _config, _rapporteur):
+        destination.write_bytes(b"extrait")
+        return destination
+
+    monkeypatch.setattr(studio_montage, "creer_extrait_verification", faux_extrait)
+
+    async def gemini_action_absente_seule(_parts, **_kwargs):
+        # Sujet present (hors_sujet false), seule l'action attendue n'est pas visible.
+        return json.dumps({
+            "conforme": False, "personnes_visibles": False, "watermark": False,
+            "logo_ajoute": False, "autre_element_superpose": False,
+            "texte_non_sous_titre": False, "flou_ou_illisible": False,
+            "hors_sujet": False, "action_absente": True,
+            "raisons": ["la voiture est garee, elle ne roule pas"],
+        })
+
+    verdict = asyncio.run(studio_montage.verifier_conformite_extrait(
+        clip, source, "https://www.tiktok.com/@demo/video/1", config,
+        studio_montage.Rapporteur(lambda **_kw: None, lambda: False, lambda: 300.0),
+        gemini_action_absente_seule,
+    ))
+    # Le plan est accepte : action_absente ne bloque pas quand le sujet est present.
+    assert verdict["conforme"] is True
+    assert any("non bloquant" in r for r in verdict["raisons"])
+
+
 def test_validation_source_gemini_indisponible_n_est_pas_un_rejet_ia(tmp_path, monkeypatch):
     """Une source dont la validation IA est impossible faute de Gemini remonte une
     ErreurGeminiIndisponible — elle ne sera jamais classée « rejected_by_ai »."""
