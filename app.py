@@ -366,7 +366,7 @@ class Config:
             google_client_secret=_env("GOOGLE_CLIENT_SECRET"),
             url_publique=_env("APP_BASE_URL") or _env("RENDER_EXTERNAL_URL"),
             duree_max_source=entier("DUREE_MAX_SOURCE_SECONDES", 180, 15, 600),
-            delai_job=entier("JOB_TIMEOUT_SECONDES", 1800, 60, 3600),
+            delai_job=entier("JOB_TIMEOUT_SECONDES", 3600, 60, 3600),
             delai_ffmpeg=entier("FFMPEG_TIMEOUT_SECONDES", 240, 30, 540),
             delai_gemini=entier("GEMINI_TIMEOUT_SECONDES", 200, 15, 300),
             delai_tikwm=entier("TIKWM_TIMEOUT_SECONDES", 30, 5, 90),
