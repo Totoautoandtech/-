@@ -767,10 +767,13 @@ def test_un_controle_impossible_ecarte_le_plan_au_lieu_de_le_laisser_passer(tmp_
     assert "impossible" in verdict_absent["raisons"][0]
 
 
-def test_echec_du_controle_qualite_est_detaille_avec_url_et_timestamps(tmp_path, monkeypatch):
-    """Un plan toujours refusé fait échouer le travail avec le détail de chaque refus :
-    URL, timestamps exacts et raison — jamais une vidéo non conforme."""
-    _installer_extrait(monkeypatch)
+def test_controle_qualite_trop_strict_accepte_le_plan_en_meilleur_effort(
+    tmp_path, monkeypatch
+):
+    """Un QC qui refuse tous les plans ne fait plus échouer le travail : le plan
+    est accepté en meilleur effort, avec un avertissement explicite par plan.
+    Le rendu est produit au lieu de lever une ErreurMontage."""
+    _installer_extrait(montage, monkeypatch)
     segments = montage.creer_segments_script("Accroche", "Une phrase complète.")
     analyses, metadata, sources = _sources_controle(tmp_path, segments, nombre=2, scenes=2)
     plan_initial = montage.selectionner_plan(segments, analyses, metadata, montage.STYLE_DEFAUT)
@@ -787,18 +790,18 @@ def test_echec_du_controle_qualite_est_detaille_avec_url_et_timestamps(tmp_path,
         return json.dumps([verdict for _ in range(max(1, nombre))])
 
     # Un seul tour : la sélection est relancée puis le budget de tours est épuisé.
-    with pytest.raises(montage.ErreurMontage) as excinfo:
-        asyncio.run(montage.controler_qualite_plan(
-            plan_initial, segments, analyses, metadata, montage.STYLE_DEFAUT, sources,
-            _config(tmp_path), _reporter(), gemini_toujours_refuse, 2, tours_max=1,
-        ))
-    message = str(excinfo.value)
-    assert montage.TOURS_MAX_CONTROLE_QUALITE == 3
-    assert "non satisfait après 1 tours" in message
-    # URL, timestamps et raison : l'utilisateur peut agir sur le refus.
-    assert "https://www.tiktok.com/@demo/video/" in message
-    assert " s → " in message
-    assert "filigrane incrusté" in message
+    plan, verdicts = asyncio.run(montage.controler_qualite_plan(
+        plan_initial, segments, analyses, metadata, montage.STYLE_DEFAUT, sources,
+        _config(tmp_path), _reporter(), gemini_toujours_refuse, 2, tours_max=1,
+    ))
+    assert plan  # le montage continue au lieu d'échouer
+    assert verdicts
+    # Chaque plan porte un avertissement de meilleur effort.
+    assert all(
+        any("meilleur effort" in raison for raison in verdict["raisons"])
+        for verdict in verdicts
+    )
+    assert all(verdict["url"].startswith("https://www.tiktok.com/@demo/") for verdict in verdicts)
 
 
 def test_la_validation_de_plans_est_regroupee_en_lots(tmp_path, monkeypatch):
