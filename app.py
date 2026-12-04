@@ -399,6 +399,10 @@ DOSSIER_TRAVAIL = RACINE / "travail"
 DOSSIER_TRAVAIL.mkdir(exist_ok=True)
 DOSSIER_JOBS = RACINE / "jobs"
 DOSSIER_JOBS.mkdir(exist_ok=True)
+# Dossier persistant des vidéos SOURCES téléchargées, rangées par livraison
+# (« sources/vidéo N/ »). C'est la copie des vraies vidéos TikTok récupérées.
+DOSSIER_SOURCES = RACINE / "sources"
+DOSSIER_SOURCES.mkdir(exist_ok=True)
 DOSSIER_VOIX_OFF = DOSSIER_TRAVAIL / "voixoff"
 DOSSIER_VOIX_OFF.mkdir(parents=True, exist_ok=True)
 # Profils d'entraînement privés : un seul JSON 0600 par cookie de session.
@@ -3978,6 +3982,93 @@ def _rapporteur_decale(contexte: "ContexteJob", base: float, amplitude: float) -
     return Rapporteur(mise_a_jour, contexte.annule, contexte.restant)
 
 
+def _prochain_numero_dossier_video() -> int:
+    """Numéro du prochain dossier de livraison « vidéo N ».
+
+    Compte les dossiers existants dans DOSSIER_VIDEOS dont le nom commence par
+    « vidéo », pour numéroter les livraisons de 1, 2, 3... (idem pour sources/).
+    """
+    compte = 0
+    if DOSSIER_VIDEOS.is_dir():
+        for entree in DOSSIER_VIDEOS.iterdir():
+            if entree.is_dir() and entree.name.startswith("vidéo"):
+                try:
+                    compte = max(compte, int(entree.name.split()[-1]))
+                except (ValueError, IndexError):
+                    pass
+    return compte + 1
+
+
+def _organiser_livraison_locale(
+    dossier_videos_livre: Path,
+    dossier_sources_livre: Path,
+    chemin_video: Optional[Path],
+    script: Optional[dict],
+    livraison: Optional[dict],
+    infos: Optional[dict],
+) -> dict[str, Any]:
+    """Construit le dossier de livraison « vidéo N » avant l'envoi Drive.
+
+    Structure produite :
+        videos/vidéo N/      finale.mp4  +  script.txt  +  voix-off.mp3  +  infos.json
+        sources/vidéo N/     copies des vidéos sources téléchargées (+ référence de style)
+
+    Les fichiers originaux restent à leur place (Drive et pipeline ne sont pas
+    perturbés) : on construit un dossier organisé, indépendant.
+    """
+    dossier_videos_livre.mkdir(parents=True, exist_ok=True)
+    dossier_sources_livre.mkdir(parents=True, exist_ok=True)
+    copie: dict[str, str] = {"video": "", "script": "", "voix": "", "sources": ""}
+
+    def _copier(origine: Optional[Path], destination: Path) -> bool:
+        if origine is None or not origine.is_file():
+            return False
+        try:
+            shutil.copy2(origine, destination)
+            return True
+        except OSError as exc:
+            logger.warning("[livraison] copie impossible %s → %s : %s", origine, destination, exc)
+            return False
+
+    if chemin_video is not None:
+        if _copier(chemin_video, dossier_videos_livre / "finale.mp4"):
+            copie["video"] = str(dossier_videos_livre / "finale.mp4")
+
+    livraison = livraison or {}
+    nom_script = livraison.get("script_nom") or "script.txt"
+    nom_voix = livraison.get("voix_nom") or "voix-off.mp3"
+    # livraison stocke des URLs /videos/<nom> ; on retrouve le fichier local dans DOSSIER_VIDEOS.
+    if livraison.get("script_url"):
+        if _copier(DOSSIER_VIDEOS / Path(livraison["script_url"]).name,
+                   dossier_videos_livre / "script.txt"):
+            copie["script"] = str(dossier_videos_livre / "script.txt")
+    if livraison.get("voix_url"):
+        if _copier(DOSSIER_VIDEOS / Path(livraison["voix_url"]).name,
+                   dossier_videos_livre / "voix-off.mp3"):
+            copie["voix"] = str(dossier_videos_livre / "voix-off.mp3")
+
+    nb_sources = 0
+    if dossier_sources_livre.is_dir():
+        nb_sources = sum(1 for f in dossier_sources_livre.iterdir() if f.is_file())
+    copie["sources"] = str(dossier_sources_livre)
+
+    # Manifest d'information : quoi a été produit, de quoi, où.
+    manifest = {
+        "dossier_video": str(dossier_videos_livre),
+        "dossier_sources": str(dossier_sources_livre),
+        "fichiers": copie,
+        "nb_sources": nb_sources,
+        **(infos or {}),
+    }
+    try:
+        (dossier_videos_livre / "infos.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError as exc:
+        logger.warning("[livraison] écriture infos.json impossible : %s", exc)
+    return manifest
+
+
 async def _produire_rst(
     requete: "RequeteRst", contexte: "ContexteJob", session_id: str = ""
 ) -> dict[str, Any]:
@@ -4419,6 +4510,15 @@ async def _produire_rst(
     elif valeur_voix:
         voix_off_path = _resoudre_voix_off(session_id, valeur_voix)
 
+    # Organisation de la livraison en dossiers AVANT l'envoi Drive :
+    #   videos/vidéo N/     → la vidéo finale + le script + la voix + infos.json
+    #   sources/vidéo N/    → copies des vidéos sources téléchargées
+    numero_livraison = _prochain_numero_dossier_video()
+    dossier_videos_livre = DOSSIER_VIDEOS / f"vidéo {numero_livraison}"
+    dossier_sources_livre = DOSSIER_SOURCES / f"vidéo {numero_livraison}"
+    dossier_videos_livre.mkdir(parents=True, exist_ok=True)
+    dossier_sources_livre.mkdir(parents=True, exist_ok=True)
+
     resultat = await construire_montage_professionnel(
         liens=[candidate["url"] for candidate in selectionnees],
         # La vidéo de départ sert de RÉFÉRENCE DE STYLE (rythme, durée des plans,
@@ -4437,6 +4537,7 @@ async def _produire_rst(
         appel_gemini=lambda *args, **kw: _appel_gemini_brut(*args, rapporteur=rapporteur, **kw),
         intensite_transitions=requete.intensite_transitions,
         voix_off=voix_off_path,
+        dossier_sources_livre=dossier_sources_livre,
     )
     # La construction a terminé toutes les validations visuelles nécessaires.
     for candidate in selectionnees:
@@ -4464,10 +4565,24 @@ async def _produire_rst(
             "voix_url": "", "voix_nom": "", "voix_erreur": "",
         }
 
+    # Organisation locale de la livraison : dossier « vidéo N » (vidéo + script +
+    # voix + infos.json) et dossier « sources/vidéo N » (vidéos téléchargées).
+    manifest = _organiser_livraison_locale(
+        dossier_videos_livre, dossier_sources_livre,
+        Path(resultat["path"]) if resultat.get("path") else None,
+        script, livraison,
+        {
+            "hook": script.get("hook", ""),
+            "sujet": (sujet or {}).get("sujet", ""),
+            "seed": seed_infos.get("url", ""),
+        },
+    )
+
     resultat.update(
         script=script, found_videos=trouves, search_queries=requetes_reelles,
         noms=noms, nombre_noms=nombre_noms, noms_couverts=noms_couverts,
         duree_max_plan=RST_DUREE_MAX_PLAN, **livraison,
+        livraison_locale=manifest,
     )
     return resultat
 

@@ -1,0 +1,13 @@
+# Railway — configuration de déploiement Vesper
+# Docs : https://docs.railway.com/reference/railway-toml
+#
+# Railway détecte le Dockerfile dans la racine et build l'image.
+# Pas de base de données nécessaire : Vesper n'en utilise pas.
+
+[service]
+name = "vesper-video-generator"
+image = "."          # build depuis le Dockerfile à la racine du repo
+
+# Le Dockerfile expose déjà le serveur sur ${PORT} (Railway fournit PORT automatiquement).
+# Aucune variable à déclarer ici : les clés API se configurent dans le tableau
+# « Variables » du projet Railway (cf. DEPLOY_RAILWAY.md).
