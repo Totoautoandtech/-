@@ -393,16 +393,22 @@ CONFIG = Config.charger()
 # Tous les chemins sont ancrés sur le dossier du dépôt, pas sur le répertoire depuis
 # lequel uvicorn a été lancé. C'est important pour les déploiements et les tests.
 RACINE = Path(__file__).resolve().parent
-DOSSIER_VIDEOS = RACINE / "videos"
-DOSSIER_VIDEOS.mkdir(exist_ok=True)
-DOSSIER_TRAVAIL = RACINE / "travail"
-DOSSIER_TRAVAIL.mkdir(exist_ok=True)
-DOSSIER_JOBS = RACINE / "jobs"
-DOSSIER_JOBS.mkdir(exist_ok=True)
+# Base des dossiers ÉCRIVABLS. Par défaut le dépôt ; sur les hôtes où le
+# filesystem du conteneur est read-only et qu'un volume persistant est mounté
+# (Deplexo : /data), on surcharge via DIR_BASE pour que videos/, sources/,
+# travail/ et jobs/ tombent sur le disque persistant. Le checkpoint des jobs
+# et le mp4 final survivent ainsi aux redémarrages du conteneur.
+BASE_ECRIVABL = Path(os.environ.get("DIR_BASE") or str(RACINE))
+DOSSIER_VIDEOS = BASE_ECRIVABL / "videos"
+DOSSIER_VIDEOS.mkdir(parents=True, exist_ok=True)
+DOSSIER_TRAVAIL = BASE_ECRIVABL / "travail"
+DOSSIER_TRAVAIL.mkdir(parents=True, exist_ok=True)
+DOSSIER_JOBS = BASE_ECRIVABL / "jobs"
+DOSSIER_JOBS.mkdir(parents=True, exist_ok=True)
 # Dossier persistant des vidéos SOURCES téléchargées, rangées par livraison
 # (« sources/vidéo N/ »). C'est la copie des vraies vidéos TikTok récupérées.
-DOSSIER_SOURCES = RACINE / "sources"
-DOSSIER_SOURCES.mkdir(exist_ok=True)
+DOSSIER_SOURCES = BASE_ECRIVABL / "sources"
+DOSSIER_SOURCES.mkdir(parents=True, exist_ok=True)
 DOSSIER_VOIX_OFF = DOSSIER_TRAVAIL / "voixoff"
 DOSSIER_VOIX_OFF.mkdir(parents=True, exist_ok=True)
 # Profils d'entraînement privés : un seul JSON 0600 par cookie de session.
