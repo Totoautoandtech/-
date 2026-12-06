@@ -4087,496 +4087,577 @@ async def _produire_rst(
     # Trace des recherches qui n'ont rien donné : sert à expliquer un échec sans rien inventer.
     echecs_recherche: list[str] = []
 
-    contexte.update(statut="analysing", progress=4, detail="Lecture de la vidéo TikTok de départ")
-    dossier_str = tempfile.mkdtemp(prefix="rst_visuel_", dir=str(DOSSIER_TRAVAIL))
-    dossier = Path(dossier_str)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=75, connect=15)) as session:
-        donnees = await _donnees_tikwm(session, "/", {"url": lien, "hd": "1"})
-        legende = str(donnees.get("title") or "").strip()
-        if not legende:
-            raise ErreurApp("Cette vidéo TikTok n'a pas de légende exploitable comme point de départ.")
-        auteur = str((donnees.get("author") or {}).get("unique_id") or "").strip().lstrip("@")
-        identifiant_depart = str(donnees.get("id") or donnees.get("video_id") or "").strip()
-
-        seed_infos = {
-            "url": lien, "title": legende[:200], "author": auteur,
-            "duration": donnees.get("duration"),
-        }
-
-        contexte.update(statut="analysing", progress=12, detail="Rédaction du script à partir de la légende")
-        script, resultat_texte = await generer_script(legende, requete.fournisseur)
-        _noter_fournisseur_texte(contexte, resultat_texte)
-        contexte.update(
-            statut="analysing", progress=18, detail="Script prêt — analyse visuelle de la vidéo",
-            script=script, seed=seed_infos,
+    # ---- REPRISE D'UN JOB INTERROMPU (spin-down / éjection du conteneur) ----
+    # Le checkpoint stocke l'état produit par chaque étape accomplie. Au
+    # redémarrage, on restaure cet état et on saute les étapes déjà faites, en
+    # repartant de la dernière étape inachevée.
+    _cp = contexte.checkpoint_charger()
+    _etat = _cp.get("etapes") or {}
+    _reprise = str(_cp.get("reprise_etape") or "")
+    # Si le mp4 du montage a été perdu (disque non persistant), on ne peut pas
+    # reprendre à « montage » ni « livraison » : on repasse au dernier checkpoint fiable.
+    if _reprise in {"montage", "livraison"}:
+        _chemin_montage = (_etat.get("montage") or {}).get("path")
+        if not _chemin_montage or not Path(str(_chemin_montage)).exists():
+            _reprise = "selection" if "selection" in _etat else ""
+            _cp["reprise_etape"] = _reprise
+            contexte.job["checkpoint"] = _cp
+            contexte.update(detail="Le rendu précédent a été perdu — re-exécution du montage.")
+    _reprendre_recherche = _reprise in {"recherche", "selection", "montage", "livraison"}
+    _reprendre_selection = _reprise in {"selection", "montage", "livraison"}
+    _reprendre_montage = _reprise in {"montage", "livraison"}
+    _reprendre_livraison = _reprise == "livraison"
+    # Restaure les variables produites par les étapes déjà accomplies.
+    if _reprendre_recherche:
+        _r = _etat.get("recherche") or {}
+        script = _r.get("script") or {}
+        seed_infos = _r.get("seed_infos") or {}
+        noms = list(_r.get("noms") or [])
+        nombre_noms = int(_r.get("nombre_noms") or nombre_noms)
+        sujet = _r.get("sujet") or {}
+        legende = str(_r.get("legende") or "")
+        auteur = str(_r.get("auteur") or "")
+        identifiant_depart = str(_r.get("identifiant_depart") or "")
+        trouves = list(_r.get("trouves") or [])
+        requetes_reelles = list(_r.get("requetes_reelles") or [])
+        echecs_recherche = list(_r.get("echecs_recherche") or [])
+    if _reprendre_selection:
+        _s = _etat.get("selection") or {}
+        selectionnees = list(_s.get("selectionnees") or [])
+        resolution = str(_s.get("resolution") or "720")
+        configuration = _s.get("configuration") or _configuration_montage(
+            requete.mode, RST_DUREE_MAX_PLAN, exiger_pertinence_visuelle=True
         )
+        plafond_reel = int(_s.get("plafond_reel") or 0)
+        noms_couverts = list(_s.get("noms_couverts") or [])
+        budget_restant = int(_s.get("budget_restant") or 0)
+    if _reprendre_montage:
+        _m = _etat.get("montage") or {}
+        resultat = {"path": _m.get("path")}
+        numero_livraison = int(_m.get("numero_livraison") or 0)
+        dossier_videos_livre = Path(str(_m.get("dossier_videos_livre") or (DOSSIER_VIDEOS / "vidéo 0")))
+        dossier_sources_livre = Path(str(_m.get("dossier_sources_livre") or (DOSSIER_SOURCES / "vidéo 0")))
+        dossier_videos_livre.mkdir(parents=True, exist_ok=True)
+        dossier_sources_livre.mkdir(parents=True, exist_ok=True)
+    if _reprendre_livraison:
+        _l = _etat.get("livraison") or {}
+        livraison = _l.get("livraison") or {}
+        manifest = _l.get("manifest") or {}
 
-        # ANALYSE VISUELLE : télécharge la vidéo, extrait des captures d'image,
-        # et demande à Gemini d'identifier le véhicule/objet précis. Si la vidéo
-        # montre une voiture, on obtient la marque + le modèle réels — pas de
-        # concepts abstraits. Le sujet visuel alimente la recherche DIRECTE par sujet.
-        sujet_visuel_captures, erreur_captures = await _analyser_sujet_visuel_captures(
-            session, lien, dossier
-        )
-        if sujet_visuel_captures.get("sujet"):
-            # Analyse visuelle réussie : elle fournit le sujet de la recherche directe.
-            sujet = sujet_visuel_captures
-            # Le TOP N de noms DISTINCTS vient de l'extraction texte de la légende :
-            # la vidéo de départ évoque plusieurs véhicules, et l'utilisateur veut un
-            # nom concret DIFFÉRENT par recherche (chevrolet c7 / honda civic / bmw z4),
-            # jamais 3 variantes du même véhicule. La capture visuelle confirme/enrichit
-            # le premier nom seulement si elle n'est pas déjà représentée.
-            noms, resultat_noms = await extraire_noms_rst(
-                legende, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
-            )
-            _noter_fournisseur_texte(contexte, resultat_noms)
-            visuel_nom = (
-                sujet_visuel_captures.get("modele")
-                or sujet_visuel_captures.get("sujet")
-                or ""
-            )
-            if visuel_nom and visuel_nom.strip():
-                noms = _deduplique_noms_distincts(
-                    [*noms, str(visuel_nom).strip()], limite=nombre_noms
-                )
-            noms = _deduplique_noms_distincts(noms, limite=nombre_noms)
-            contexte.update(
-                statut="analysing", progress=20,
-                detail=(
-                    f"Sujet visuel identifié sur les captures : {sujet.get('sujet', '?')}"
-                    + (f" — marque : {sujet.get('marque', '?')}" if sujet.get("marque") else "")
-                    + (f" — modèle : {sujet.get('modele', '?')}" if sujet.get("modele") else "")
-                ),
-                noms=noms, nombre_noms=nombre_noms, sujet=sujet,
-            )
-        else:
-            avec_reperage = False
-            # Repli : extraction texte seule (légende sans images).
-            contexte.update(statut="analysing", progress=19, detail="Analyse visuelle impossible — repli sur la légende")
+    if not _reprendre_recherche:
+        contexte.update(statut="analysing", progress=4, detail="Lecture de la vidéo TikTok de départ")
+        dossier_str = tempfile.mkdtemp(prefix="rst_visuel_", dir=str(DOSSIER_TRAVAIL))
+        dossier = Path(dossier_str)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=75, connect=15)) as session:
+            donnees = await _donnees_tikwm(session, "/", {"url": lien, "hd": "1"})
+            legende = str(donnees.get("title") or "").strip()
+            if not legende:
+                raise ErreurApp("Cette vidéo TikTok n'a pas de légende exploitable comme point de départ.")
+            auteur = str((donnees.get("author") or {}).get("unique_id") or "").strip().lstrip("@")
+            identifiant_depart = str(donnees.get("id") or donnees.get("video_id") or "").strip()
 
-            # TOP N : 3 ou 5 noms tirés de la vraie légende, chacun cherché séparément.
-            noms, resultat_noms = await extraire_noms_rst(
-                legende, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
-            )
-            _noter_fournisseur_texte(contexte, resultat_noms)
-            noms = _deduplique_noms_distincts(noms, limite=nombre_noms)
-            contexte.update(
-                statut="analysing", progress=20,
-                detail=(
-                    f"{len(noms)} nom(s) distinct(s) à chercher : {', '.join(noms)}" if noms
-                    else "Aucun nom exploitable — recherche par sujet visuel"
-                ),
-                noms=noms, nombre_noms=nombre_noms,
-            )
+            seed_infos = {
+                "url": lien, "title": legende[:200], "author": auteur,
+                "duration": donnees.get("duration"),
+            }
 
-            # Sujet VISUEL (repli texte) : identifie l'objet/véhicule réellement filmé.
-            sujet, resultat_sujet = await extraire_sujet_rst(
-                legende, script.get("mot_cle_broll", ""), requete.fournisseur
-            )
-            _noter_fournisseur_texte(contexte, resultat_sujet)
-            contexte.update(
-                statut="analysing", progress=21,
-                detail=(
-                    f"Sujet visuel (texte) : {sujet.get('sujet', '?')}"
-                    + (f" (action : {sujet.get('action', '?')})" if sujet.get("action") else "")
-                    + (f" — marque : {sujet.get('marque', '?')}" if sujet.get("marque") else "")
-                ),
-                sujet=sujet,
-            )
-
-        # Le sujet visuel est maintenant connu (branche capture ou repli texte) :
-        # régénère le script en injectant le sujet réel, pour que le script parle
-        # de ce qui sera réellement filmé. Sans cela, le script invente des objets
-        # différents des sources trouvées, et le contrôle de pertinence stricte
-        # rejette tous les plans (« aucune scène assez pertinente »).
-        parties_sujet: list[str] = []
-        pieces_sujet = [
-            str(sujet.get(cle) or "").strip()
-            for cle in ("marque", "modele", "sujet", "action")
-        ]
-        if any(pieces_sujet):
-            parties_sujet.append("sujet visuel : " + " / ".join(p for p in pieces_sujet if p))
-        if noms:
-            parties_sujet.append("noms de recherche : " + ", ".join(noms))
-        contexte_sujet = " ; ".join(parties_sujet)
-        if contexte_sujet:
-            script, resultat_texte = await generer_script(
-                legende, requete.fournisseur, contexte_sujet=contexte_sujet
-            )
+            contexte.update(statut="analysing", progress=12, detail="Rédaction du script à partir de la légende")
+            script, resultat_texte = await generer_script(legende, requete.fournisseur)
             _noter_fournisseur_texte(contexte, resultat_texte)
-            contexte.update(script=script)
-
-        requetes_reelles: list[str] = []
-        candidats: dict[str, dict] = {}
-        tikwm_recherche_bloquee = False
-        # Mémoire des sources publiques : une source bloquée n'est plus tentée, la
-        # dernière qui a fourni des liens est interrogée en premier ensuite.
-        etat_sources = EtatSourcesDecouverte()
-
-        async def accumuler(videos: Any, origine: str, nom: str = "") -> int:
-            """Ajoute les vidéos réellement renvoyées et retourne le nombre de nouveautés."""
-            nouvelles = 0
-            for video in videos or []:
-                candidate = _normaliser_candidat_rst(video, origine, nom)
-                if not candidate or candidate["video_id"] == identifiant_depart:
-                    continue
-                if candidate["video_id"] not in candidats:
-                    candidats[candidate["video_id"]] = candidate
-                    nouvelles += 1
-            return nouvelles
-
-        async def valider_et_accumuler(
-            liens_publiques: list[dict], nom: str = "", limite_nouvelles: int = 20
-        ) -> int:
-            """Revalide chaque lien découvert via TikWM /api/ (identifiant, auteur,
-            titre et durée réels) — jamais de métadonnée inventée."""
-            nouvelles = 0
-            for entree in liens_publiques:
-                if len(candidats) >= CONFIG.rst_candidats_max or nouvelles >= limite_nouvelles:
-                    break
-                try:
-                    await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
-                    donnees_v = await _donnees_tikwm(session, "/", {"url": entree["url"], "hd": "1"})
-                    cand = _normaliser_candidat_rst(donnees_v, entree["origin"], nom)
-                    if not cand or cand["video_id"] == identifiant_depart:
-                        continue
-                    if cand["video_id"] not in candidats:
-                        candidats[cand["video_id"]] = cand
-                        nouvelles += 1
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("[RsT] revalidation TikWM échouée pour %s : %s", entree["url"], exc)
-            return nouvelles
-
-        def publier(detail: str, progression: int) -> None:
             contexte.update(
-                statut="searching", progress=progression, detail=detail,
-                found_videos=list(candidats.values()), search_queries=list(requetes_reelles),
-                noms=noms, sujet=sujet,
+                statut="analysing", progress=18, detail="Script prêt — analyse visuelle de la vidéo",
+                script=script, seed=seed_infos,
             )
 
-        # 1) Recherche DIRECTE sur TikTok par SUJET VISUEL (pas les publications du compte).
-        # Hiérarchie de repli : sujet exact + action → marque + action → catégorie + action.
-        # Les hashtags ne servent à rien : on cherche par sujet concret, pas par mot-clé abstrait.
-        sujet_recherche = sujet.get("requetes") or []
-        if not sujet_recherche and sujet.get("sujet"):
-            sujet_recherche = [sujet["sujet"]]
-        if not sujet_recherche:
-            echecs_recherche.append("aucun sujet visuel identifiable")
-
-        libelles_hierarchie = ["sujet exact + action", "marque + action", "catégorie + action"]
-        for index_requete, requete_sujet in enumerate(sujet_recherche):
-            if len(candidats) >= CONFIG.rst_candidats_max:
-                echecs_recherche.append(f"« {requete_sujet} » : quota de candidates déjà atteint")
-                continue
-            requetes_reelles.append(requete_sujet)
-            libelle = libelles_hierarchie[index_requete] if index_requete < 3 else "recherche élargie"
-            progression = 24 + int(5 * index_requete)
-            contexte.update(
-                statut="searching", progress=progression,
-                detail=f"Recherche TikTok par sujet ({libelle}) : « {requete_sujet} »",
-                sujet=sujet,
+            # ANALYSE VISUELLE : télécharge la vidéo, extrait des captures d'image,
+            # et demande à Gemini d'identifier le véhicule/objet précis. Si la vidéo
+            # montre une voiture, on obtient la marque + le modèle réels — pas de
+            # concepts abstraits. Le sujet visuel alimente la recherche DIRECTE par sujet.
+            sujet_visuel_captures, erreur_captures = await _analyser_sujet_visuel_captures(
+                session, lien, dossier
             )
-            nouvelles = 0
-            if not tikwm_recherche_bloquee:
-                try:
-                    await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
-                    resultats = await _donnees_tikwm(
-                        session, "/feed/search",
-                        {"keywords": requete_sujet, "count": str(min(CONFIG.rst_candidats_max, 20))},
+            if sujet_visuel_captures.get("sujet"):
+                # Analyse visuelle réussie : elle fournit le sujet de la recherche directe.
+                sujet = sujet_visuel_captures
+                # Le TOP N de noms DISTINCTS vient de l'extraction texte de la légende :
+                # la vidéo de départ évoque plusieurs véhicules, et l'utilisateur veut un
+                # nom concret DIFFÉRENT par recherche (chevrolet c7 / honda civic / bmw z4),
+                # jamais 3 variantes du même véhicule. La capture visuelle confirme/enrichit
+                # le premier nom seulement si elle n'est pas déjà représentée.
+                noms, resultat_noms = await extraire_noms_rst(
+                    legende, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
+                )
+                _noter_fournisseur_texte(contexte, resultat_noms)
+                visuel_nom = (
+                    sujet_visuel_captures.get("modele")
+                    or sujet_visuel_captures.get("sujet")
+                    or ""
+                )
+                if visuel_nom and visuel_nom.strip():
+                    noms = _deduplique_noms_distincts(
+                        [*noms, str(visuel_nom).strip()], limite=nombre_noms
                     )
-                    nouvelles = await accumuler(
-                        resultats.get("videos") or [], f"recherche « {requete_sujet} »", requete_sujet
-                    )
-                except ErreurTikwm403:
-                    logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", requete_sujet)
-                    tikwm_recherche_bloquee = True
-                except ErreurApp as exc:
-                    logger.warning("[RsT] recherche « %s » indisponible : %s", requete_sujet, exc)
-                    echecs_recherche.append(f"« {requete_sujet} » : {exc}")
-
-            # TikWM bloqué (403) ou aucun résultat : la chaîne publique prend le relais.
-            if tikwm_recherche_bloquee or nouvelles == 0:
+                noms = _deduplique_noms_distincts(noms, limite=nombre_noms)
                 contexte.update(
-                    statut="searching", progress=progression,
-                    detail=f"Recherche publique par sujet ({libelle}) : « {requete_sujet} »",
+                    statut="analysing", progress=20,
+                    detail=(
+                        f"Sujet visuel identifié sur les captures : {sujet.get('sujet', '?')}"
+                        + (f" — marque : {sujet.get('marque', '?')}" if sujet.get("marque") else "")
+                        + (f" — modèle : {sujet.get('modele', '?')}" if sujet.get("modele") else "")
+                    ),
+                    noms=noms, nombre_noms=nombre_noms, sujet=sujet,
+                )
+            else:
+                avec_reperage = False
+                # Repli : extraction texte seule (légende sans images).
+                contexte.update(statut="analysing", progress=19, detail="Analyse visuelle impossible — repli sur la légende")
+
+                # TOP N : 3 ou 5 noms tirés de la vraie légende, chacun cherché séparément.
+                noms, resultat_noms = await extraire_noms_rst(
+                    legende, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
+                )
+                _noter_fournisseur_texte(contexte, resultat_noms)
+                noms = _deduplique_noms_distincts(noms, limite=nombre_noms)
+                contexte.update(
+                    statut="analysing", progress=20,
+                    detail=(
+                        f"{len(noms)} nom(s) distinct(s) à chercher : {', '.join(noms)}" if noms
+                        else "Aucun nom exploitable — recherche par sujet visuel"
+                    ),
+                    noms=noms, nombre_noms=nombre_noms,
+                )
+
+                # Sujet VISUEL (repli texte) : identifie l'objet/véhicule réellement filmé.
+                sujet, resultat_sujet = await extraire_sujet_rst(
+                    legende, script.get("mot_cle_broll", ""), requete.fournisseur
+                )
+                _noter_fournisseur_texte(contexte, resultat_sujet)
+                contexte.update(
+                    statut="analysing", progress=21,
+                    detail=(
+                        f"Sujet visuel (texte) : {sujet.get('sujet', '?')}"
+                        + (f" (action : {sujet.get('action', '?')})" if sujet.get("action") else "")
+                        + (f" — marque : {sujet.get('marque', '?')}" if sujet.get("marque") else "")
+                    ),
                     sujet=sujet,
                 )
-                liens_publiques = await _decouvrir_publique(
-                    session, requete=requete_sujet, limite=min(CONFIG.rst_candidats_max, 20),
-                    etat=etat_sources,
+
+            # Le sujet visuel est maintenant connu (branche capture ou repli texte) :
+            # régénère le script en injectant le sujet réel, pour que le script parle
+            # de ce qui sera réellement filmé. Sans cela, le script invente des objets
+            # différents des sources trouvées, et le contrôle de pertinence stricte
+            # rejette tous les plans (« aucune scène assez pertinente »).
+            parties_sujet: list[str] = []
+            pieces_sujet = [
+                str(sujet.get(cle) or "").strip()
+                for cle in ("marque", "modele", "sujet", "action")
+            ]
+            if any(pieces_sujet):
+                parties_sujet.append("sujet visuel : " + " / ".join(p for p in pieces_sujet if p))
+            if noms:
+                parties_sujet.append("noms de recherche : " + ", ".join(noms))
+            contexte_sujet = " ; ".join(parties_sujet)
+            if contexte_sujet:
+                script, resultat_texte = await generer_script(
+                    legende, requete.fournisseur, contexte_sujet=contexte_sujet
                 )
-                nouvelles += await valider_et_accumuler(
-                    liens_publiques, requete_sujet, limite_nouvelles=min(CONFIG.rst_candidats_max, 20)
+                _noter_fournisseur_texte(contexte, resultat_texte)
+                contexte.update(script=script)
+
+            requetes_reelles: list[str] = []
+            candidats: dict[str, dict] = {}
+            tikwm_recherche_bloquee = False
+            # Mémoire des sources publiques : une source bloquée n'est plus tentée, la
+            # dernière qui a fourni des liens est interrogée en premier ensuite.
+            etat_sources = EtatSourcesDecouverte()
+
+            async def accumuler(videos: Any, origine: str, nom: str = "") -> int:
+                """Ajoute les vidéos réellement renvoyées et retourne le nombre de nouveautés."""
+                nouvelles = 0
+                for video in videos or []:
+                    candidate = _normaliser_candidat_rst(video, origine, nom)
+                    if not candidate or candidate["video_id"] == identifiant_depart:
+                        continue
+                    if candidate["video_id"] not in candidats:
+                        candidats[candidate["video_id"]] = candidate
+                        nouvelles += 1
+                return nouvelles
+
+            async def valider_et_accumuler(
+                liens_publiques: list[dict], nom: str = "", limite_nouvelles: int = 20
+            ) -> int:
+                """Revalide chaque lien découvert via TikWM /api/ (identifiant, auteur,
+                titre et durée réels) — jamais de métadonnée inventée."""
+                nouvelles = 0
+                for entree in liens_publiques:
+                    if len(candidats) >= CONFIG.rst_candidats_max or nouvelles >= limite_nouvelles:
+                        break
+                    try:
+                        await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
+                        donnees_v = await _donnees_tikwm(session, "/", {"url": entree["url"], "hd": "1"})
+                        cand = _normaliser_candidat_rst(donnees_v, entree["origin"], nom)
+                        if not cand or cand["video_id"] == identifiant_depart:
+                            continue
+                        if cand["video_id"] not in candidats:
+                            candidats[cand["video_id"]] = cand
+                            nouvelles += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("[RsT] revalidation TikWM échouée pour %s : %s", entree["url"], exc)
+                return nouvelles
+
+            def publier(detail: str, progression: int) -> None:
+                contexte.update(
+                    statut="searching", progress=progression, detail=detail,
+                    found_videos=list(candidats.values()), search_queries=list(requetes_reelles),
+                    noms=noms, sujet=sujet,
                 )
 
-            if nouvelles == 0 and not any(e.startswith(f"« {requete_sujet} »") for e in echecs_recherche):
-                echecs_recherche.append(f"« {requete_sujet} » : aucun résultat")
-            publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", progression)
-            # Si le sujet exact a ramené des vidéos, les replis plus larges ne sont pas nécessaires.
-            if nouvelles > 0 and index_requete == 0:
-                break
+            # 1) Recherche DIRECTE sur TikTok par SUJET VISUEL (pas les publications du compte).
+            # Hiérarchie de repli : sujet exact + action → marque + action → catégorie + action.
+            # Les hashtags ne servent à rien : on cherche par sujet concret, pas par mot-clé abstrait.
+            sujet_recherche = sujet.get("requetes") or []
+            if not sujet_recherche and sujet.get("sujet"):
+                sujet_recherche = [sujet["sujet"]]
+            if not sujet_recherche:
+                echecs_recherche.append("aucun sujet visuel identifiable")
 
-        # 2) Une recherche TikTok par nom du TOP N, dans l'ordre d'importance.
-        # Chaque nom reçoit sa part du quota pour qu'aucun n'écrase les autres.
-        part_par_nom = max(5, CONFIG.rst_candidats_max // max(1, len(noms))) if noms else 0
-        for rang, nom in enumerate(noms, start=1):
-            if len(candidats) >= CONFIG.rst_candidats_max:
-                echecs_recherche.append(f"« {nom} » : quota de candidates déjà atteint")
-                continue
-            requetes_reelles.append(nom)
-            progression = 30 + int(8 * rang / max(1, len(noms)))
-            contexte.update(
-                statut="searching", progress=progression,
-                detail=f"Recherche TikTok {rang}/{len(noms)} : « {nom} »",
-                noms=noms,
-            )
-            nouvelles = 0
-            if not tikwm_recherche_bloquee:
-                try:
-                    await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
-                    resultats = await _donnees_tikwm(
-                        session, "/feed/search", {"keywords": nom, "count": str(part_par_nom)}
-                    )
-                    nouvelles = await accumuler(
-                        resultats.get("videos") or [], f"recherche « {nom} »", nom
-                    )
-                except ErreurTikwm403:
-                    logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", nom)
-                    tikwm_recherche_bloquee = True
-                except ErreurApp as exc:
-                    logger.warning("[RsT] recherche « %s » indisponible : %s", nom, exc)
-                    echecs_recherche.append(f"« {nom} » : {exc}")
-
-            # TikWM bloqué (403) ou aucun résultat : la chaîne publique prend le relais.
-            if tikwm_recherche_bloquee or nouvelles == 0:
+            libelles_hierarchie = ["sujet exact + action", "marque + action", "catégorie + action"]
+            for index_requete, requete_sujet in enumerate(sujet_recherche):
+                if len(candidats) >= CONFIG.rst_candidats_max:
+                    echecs_recherche.append(f"« {requete_sujet} » : quota de candidates déjà atteint")
+                    continue
+                requetes_reelles.append(requete_sujet)
+                libelle = libelles_hierarchie[index_requete] if index_requete < 3 else "recherche élargie"
+                progression = 24 + int(5 * index_requete)
                 contexte.update(
                     statut="searching", progress=progression,
-                    detail=f"Recherche publique {rang}/{len(noms)} : « {nom} »",
-                    noms=noms,
-                )
-                liens_publiques = await _decouvrir_publique(
-                    session, requete=nom, limite=part_par_nom, etat=etat_sources
-                )
-                nouvelles += await valider_et_accumuler(
-                    liens_publiques, nom, limite_nouvelles=part_par_nom
-                )
-
-            if nouvelles == 0 and not any(e.startswith(f"« {nom} »") for e in echecs_recherche):
-                echecs_recherche.append(f"« {nom} » : aucun résultat")
-            publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", progression)
-
-        # 3) Filet de sécurité : si le TOP N n'a rien ramené, on réessaie avec les mots-clés
-        # bruts de la légende. Sans cela, une légende sans nom propre condamnait le travail.
-        if not candidats:
-            deja_tentees = {requete.casefold() for requete in requetes_reelles}
-            replis = [
-                mot for mot in _extraire_mots_cles_rst(
-                    legende, script.get("mot_cle_broll", ""), limite=nombre_noms
-                )
-                if mot.casefold() not in deja_tentees
-            ]
-            for mot_cle in replis:
-                requetes_reelles.append(mot_cle)
-                contexte.update(
-                    statut="searching", progress=39,
-                    detail=f"Recherche élargie « {mot_cle} »", noms=noms,
+                    detail=f"Recherche TikTok par sujet ({libelle}) : « {requete_sujet} »",
+                    sujet=sujet,
                 )
                 nouvelles = 0
                 if not tikwm_recherche_bloquee:
                     try:
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
                         resultats = await _donnees_tikwm(
-                            session, "/feed/search", {"keywords": mot_cle, "count": "20"}
+                            session, "/feed/search",
+                            {"keywords": requete_sujet, "count": str(min(CONFIG.rst_candidats_max, 20))},
                         )
                         nouvelles = await accumuler(
-                            resultats.get("videos") or [], f"recherche élargie « {mot_cle} »"
+                            resultats.get("videos") or [], f"recherche « {requete_sujet} »", requete_sujet
                         )
                     except ErreurTikwm403:
-                        logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", mot_cle)
+                        logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", requete_sujet)
                         tikwm_recherche_bloquee = True
                     except ErreurApp as exc:
-                        logger.warning("[RsT] recherche élargie « %s » indisponible : %s", mot_cle, exc)
-                        echecs_recherche.append(f"« {mot_cle} » : {exc}")
+                        logger.warning("[RsT] recherche « %s » indisponible : %s", requete_sujet, exc)
+                        echecs_recherche.append(f"« {requete_sujet} » : {exc}")
 
                 # TikWM bloqué (403) ou aucun résultat : la chaîne publique prend le relais.
                 if tikwm_recherche_bloquee or nouvelles == 0:
+                    contexte.update(
+                        statut="searching", progress=progression,
+                        detail=f"Recherche publique par sujet ({libelle}) : « {requete_sujet} »",
+                        sujet=sujet,
+                    )
                     liens_publiques = await _decouvrir_publique(
-                        session, requete=mot_cle, limite=20, etat=etat_sources
+                        session, requete=requete_sujet, limite=min(CONFIG.rst_candidats_max, 20),
+                        etat=etat_sources,
                     )
                     nouvelles += await valider_et_accumuler(
-                        liens_publiques, limite_nouvelles=20
+                        liens_publiques, requete_sujet, limite_nouvelles=min(CONFIG.rst_candidats_max, 20)
                     )
 
-                if nouvelles == 0 and not any(e.startswith(f"« {mot_cle} »") for e in echecs_recherche):
-                    echecs_recherche.append(f"« {mot_cle} » : aucun résultat")
-                publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", 40)
-                if candidats:
+                if nouvelles == 0 and not any(e.startswith(f"« {requete_sujet} »") for e in echecs_recherche):
+                    echecs_recherche.append(f"« {requete_sujet} » : aucun résultat")
+                publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", progression)
+                # Si le sujet exact a ramené des vidéos, les replis plus larges ne sont pas nécessaires.
+                if nouvelles > 0 and index_requete == 0:
                     break
 
-    # Pertinence TEXTE des candidates : pour un sujet téléphone/produit, une vidéo
-    # « voyage / skyline / Dubaï » sans aucun mot tech est jolie mais hors sujet —
-    # elle passe derrière les titres proches du sujet, ou est écartée à la sélection.
-    sujet_telephone = _sujet_telephone_rst(
-        legende, script.get("mot_cle_broll", ""), " ".join(noms),
-        script.get("hook", ""), script.get("corps", ""),
-    )
-    # Chaque nom du TOP N est représenté à tour de rôle avant de plafonner les
-    # candidates ; dans chaque file de nom, les titres les plus pertinents ouvrent.
-    trouves = _repartir_par_nom(
-        _classer_candidats_rst(list(candidats.values()), sujet_telephone), noms
-    )[: CONFIG.rst_candidats_max]
-    contexte.update(
-        statut="searching", progress=42,
-        detail=f"{len(trouves)} vidéo(s) trouvée(s) — sélection des meilleures sources",
-        found_videos=trouves, search_queries=requetes_reelles, noms=noms, sujet=sujet,
-    )
-    if not trouves:
-        # Recherche vide : on dit exactement ce qui a été tenté et ce que ça a donné.
-        if not requetes_reelles:
+            # 2) Une recherche TikTok par nom du TOP N, dans l'ordre d'importance.
+            # Chaque nom reçoit sa part du quota pour qu'aucun n'écrase les autres.
+            part_par_nom = max(5, CONFIG.rst_candidats_max // max(1, len(noms))) if noms else 0
+            for rang, nom in enumerate(noms, start=1):
+                if len(candidats) >= CONFIG.rst_candidats_max:
+                    echecs_recherche.append(f"« {nom} » : quota de candidates déjà atteint")
+                    continue
+                requetes_reelles.append(nom)
+                progression = 30 + int(8 * rang / max(1, len(noms)))
+                contexte.update(
+                    statut="searching", progress=progression,
+                    detail=f"Recherche TikTok {rang}/{len(noms)} : « {nom} »",
+                    noms=noms,
+                )
+                nouvelles = 0
+                if not tikwm_recherche_bloquee:
+                    try:
+                        await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
+                        resultats = await _donnees_tikwm(
+                            session, "/feed/search", {"keywords": nom, "count": str(part_par_nom)}
+                        )
+                        nouvelles = await accumuler(
+                            resultats.get("videos") or [], f"recherche « {nom} »", nom
+                        )
+                    except ErreurTikwm403:
+                        logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", nom)
+                        tikwm_recherche_bloquee = True
+                    except ErreurApp as exc:
+                        logger.warning("[RsT] recherche « %s » indisponible : %s", nom, exc)
+                        echecs_recherche.append(f"« {nom} » : {exc}")
+
+                # TikWM bloqué (403) ou aucun résultat : la chaîne publique prend le relais.
+                if tikwm_recherche_bloquee or nouvelles == 0:
+                    contexte.update(
+                        statut="searching", progress=progression,
+                        detail=f"Recherche publique {rang}/{len(noms)} : « {nom} »",
+                        noms=noms,
+                    )
+                    liens_publiques = await _decouvrir_publique(
+                        session, requete=nom, limite=part_par_nom, etat=etat_sources
+                    )
+                    nouvelles += await valider_et_accumuler(
+                        liens_publiques, nom, limite_nouvelles=part_par_nom
+                    )
+
+                if nouvelles == 0 and not any(e.startswith(f"« {nom} »") for e in echecs_recherche):
+                    echecs_recherche.append(f"« {nom} » : aucun résultat")
+                publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", progression)
+
+            # 3) Filet de sécurité : si le TOP N n'a rien ramené, on réessaie avec les mots-clés
+            # bruts de la légende. Sans cela, une légende sans nom propre condamnait le travail.
+            if not candidats:
+                deja_tentees = {requete.casefold() for requete in requetes_reelles}
+                replis = [
+                    mot for mot in _extraire_mots_cles_rst(
+                        legende, script.get("mot_cle_broll", ""), limite=nombre_noms
+                    )
+                    if mot.casefold() not in deja_tentees
+                ]
+                for mot_cle in replis:
+                    requetes_reelles.append(mot_cle)
+                    contexte.update(
+                        statut="searching", progress=39,
+                        detail=f"Recherche élargie « {mot_cle} »", noms=noms,
+                    )
+                    nouvelles = 0
+                    if not tikwm_recherche_bloquee:
+                        try:
+                            await asyncio.sleep(1.0)
+                            resultats = await _donnees_tikwm(
+                                session, "/feed/search", {"keywords": mot_cle, "count": "20"}
+                            )
+                            nouvelles = await accumuler(
+                                resultats.get("videos") or [], f"recherche élargie « {mot_cle} »"
+                            )
+                        except ErreurTikwm403:
+                            logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", mot_cle)
+                            tikwm_recherche_bloquee = True
+                        except ErreurApp as exc:
+                            logger.warning("[RsT] recherche élargie « %s » indisponible : %s", mot_cle, exc)
+                            echecs_recherche.append(f"« {mot_cle} » : {exc}")
+
+                    # TikWM bloqué (403) ou aucun résultat : la chaîne publique prend le relais.
+                    if tikwm_recherche_bloquee or nouvelles == 0:
+                        liens_publiques = await _decouvrir_publique(
+                            session, requete=mot_cle, limite=20, etat=etat_sources
+                        )
+                        nouvelles += await valider_et_accumuler(
+                            liens_publiques, limite_nouvelles=20
+                        )
+
+                    if nouvelles == 0 and not any(e.startswith(f"« {mot_cle} »") for e in echecs_recherche):
+                        echecs_recherche.append(f"« {mot_cle} » : aucun résultat")
+                    publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", 40)
+                    if candidats:
+                        break
+
+        # Pertinence TEXTE des candidates : pour un sujet téléphone/produit, une vidéo
+        # « voyage / skyline / Dubaï » sans aucun mot tech est jolie mais hors sujet —
+        # elle passe derrière les titres proches du sujet, ou est écartée à la sélection.
+        sujet_telephone = _sujet_telephone_rst(
+            legende, script.get("mot_cle_broll", ""), " ".join(noms),
+            script.get("hook", ""), script.get("corps", ""),
+        )
+        # Chaque nom du TOP N est représenté à tour de rôle avant de plafonner les
+        # candidates ; dans chaque file de nom, les titres les plus pertinents ouvrent.
+        trouves = _repartir_par_nom(
+            _classer_candidats_rst(list(candidats.values()), sujet_telephone), noms
+        )[: CONFIG.rst_candidats_max]
+        contexte.update(
+            statut="searching", progress=42,
+            detail=f"{len(trouves)} vidéo(s) trouvée(s) — sélection des meilleures sources",
+            found_videos=trouves, search_queries=requetes_reelles, noms=noms, sujet=sujet,
+        )
+        if not trouves:
+            # Recherche vide : on dit exactement ce qui a été tenté et ce que ça a donné.
+            if not requetes_reelles:
+                raise ErreurApp(
+                    "RsT n'a pu construire aucune recherche : la légende de cette vidéo ne "
+                    "contient ni nom ni mot-clé exploitable. Choisis une vidéo de départ dont "
+                    "la description mentionne un sujet précis."
+                )
+            detail = " ; ".join(echecs_recherche[:6]) if echecs_recherche else "aucun résultat"
             raise ErreurApp(
-                "RsT n'a pu construire aucune recherche : la légende de cette vidéo ne "
-                "contient ni nom ni mot-clé exploitable. Choisis une vidéo de départ dont "
-                "la description mentionne un sujet précis."
+                f"RsT n'a trouvé aucune autre vidéo TikTok exploitable. "
+                f"{len(requetes_reelles)} recherche(s) tentée(s) — {detail}."
             )
-        detail = " ; ".join(echecs_recherche[:6]) if echecs_recherche else "aucun résultat"
-        raise ErreurApp(
-            f"RsT n'a trouvé aucune autre vidéo TikTok exploitable. "
-            f"{len(requetes_reelles)} recherche(s) tentée(s) — {detail}."
+
+
+        contexte.checkpoint_sauvegarder("recherche", {
+            "script": script, "seed_infos": seed_infos, "noms": noms,
+            "nombre_noms": nombre_noms, "sujet": sujet, "legende": legende,
+            "auteur": auteur, "identifiant_depart": identifiant_depart,
+            "trouves": trouves, "requetes_reelles": requetes_reelles,
+            "echecs_recherche": echecs_recherche,
+        })
+    if not _reprendre_selection:
+        # Mode strict RsT : la vidéo de départ sert de référence de STYLE et aucun plan
+        # hors sujet ne doit passer. Mieux vaut échouer clairement qu'un montage nul.
+        configuration = _configuration_montage(
+            requete.mode, RST_DUREE_MAX_PLAN, exiger_pertinence_visuelle=True
         )
-
-    # Mode strict RsT : la vidéo de départ sert de référence de STYLE et aucun plan
-    # hors sujet ne doit passer. Mieux vaut échouer clairement qu'un montage nul.
-    configuration = _configuration_montage(
-        requete.mode, RST_DUREE_MAX_PLAN, exiger_pertinence_visuelle=True
-    )
-    selectionnees, trouves = _selectionner_sources_rst(
-        trouves, CONFIG.rst_sources_max, float(CONFIG.duree_max_source)
-    )
-    plafond_reel = max(
-        90, min(PLAFOND_ESTIMATION_MONTAGE, int(contexte.restant()) - int(LIVRAISON_RESERVE) - 45)
-    )
-    try:
-        duree_reference = float(seed_infos.get("duration") or 0)
-    except (TypeError, ValueError):
-        duree_reference = 0.0
-    selectionnees = _reduire_selon_estimation(
-        selectionnees, configuration, plafond_reel, duree_reference=duree_reference
-    )
-    # Une candidate n'est pas affichée comme « retenue » pendant que Gemini et
-    # FFprobe valident encore ses plans. Le statut est publié provisoirement ;
-    # `selected=True` n'est rétabli qu'après le montage réussi ci-dessous.
-    for candidate in trouves:
-        if candidate in selectionnees:
-            candidate["selected"] = False
-            candidate["validation_status"] = "awaiting_visual_ai"
-    if not selectionnees:
-        rejets = [str(c.get("rejet") or "raison inconnue") for c in trouves if not c.get("selected")]
-        detail = " ; ".join(rejets[:6]) if rejets else "durées hors limites"
-        raise ErreurApp(
-            "Aucune vidéo trouvée n'est exploitable pour le montage. "
-            f"Principaux rejets : {detail}."
+        selectionnees, trouves = _selectionner_sources_rst(
+            trouves, CONFIG.rst_sources_max, float(CONFIG.duree_max_source)
         )
-    noms_couverts = sorted({s["nom"] for s in selectionnees if s.get("nom")})
-    budget_restant = max(0, int(contexte.restant()))
-    contexte.update(
-        statut="selecting", progress=44,
-        detail=(
-            f"Budget restant : {budget_restant} s — "
-            f"{len(selectionnees)} candidate(s) en validation sur {len(trouves)} trouvée(s)"
-            + (f" — {len(noms_couverts)}/{len(noms)} nom(s) couvert(s)" if noms else "")
-        ),
-        found_videos=trouves, search_queries=requetes_reelles, noms=noms, sujet=sujet,
-        plafond_reel=plafond_reel,
-    )
-
-    resolution = "1080" if (requete.mode == "qualite" and CONFIG.autoriser_export_1080) else "720"
-    rapporteur = _rapporteur_decale(contexte, 45.0, 0.45)
-
-    # Générer la voix off via Edge-TTS si un nom de voix est fourni (pas un hash).
-    voix_off_path = None
-    valeur_voix = str(requete.voix_off or "").strip()
-    if valeur_voix and not re.fullmatch(r"[a-f0-9]{32}(\.[a-z0-9]{1,5})?", valeur_voix):
-        base = uuid.uuid4().hex
-        chemin_mp3 = DOSSIER_VIDEOS / f"{base}.mp3"
+        plafond_reel = max(
+            90, min(PLAFOND_ESTIMATION_MONTAGE, int(contexte.restant()) - int(LIVRAISON_RESERVE) - 45)
+        )
         try:
-            await synthetiser_voix_off(
-                texte_a_dire(script), chemin_mp3, budget=budget_restant,
-                voix=valeur_voix,
-            )
-            voix_off_path = chemin_mp3
-            logger.info("[RsT] voix off générée : %s (%s)", chemin_mp3.name, valeur_voix)
-        except ErreurApp as exc:
-            logger.warning("[RsT] génération voix off échouée : %s", exc)
-    elif valeur_voix:
-        voix_off_path = _resoudre_voix_off(session_id, valeur_voix)
-
-    # Organisation de la livraison en dossiers AVANT l'envoi Drive :
-    #   videos/vidéo N/     → la vidéo finale + le script + la voix + infos.json
-    #   sources/vidéo N/    → copies des vidéos sources téléchargées
-    numero_livraison = _prochain_numero_dossier_video()
-    dossier_videos_livre = DOSSIER_VIDEOS / f"vidéo {numero_livraison}"
-    dossier_sources_livre = DOSSIER_SOURCES / f"vidéo {numero_livraison}"
-    dossier_videos_livre.mkdir(parents=True, exist_ok=True)
-    dossier_sources_livre.mkdir(parents=True, exist_ok=True)
-
-    resultat = await construire_montage_professionnel(
-        liens=[candidate["url"] for candidate in selectionnees],
-        # La vidéo de départ sert de RÉFÉRENCE DE STYLE (rythme, durée des plans,
-        # sous-titres, transitions) — jamais de contenu : ses images, son logo et
-        # son watermark ne sont pas réutilisés. Inaccessible ? Style par défaut.
-        lien_reference=lien,
-        reference_optionnelle=True,
-        hook=script["hook"].strip(),
-        corps=script["corps"].strip(),
-        resolution=resolution,
-        style_sous_titres="classique",
-        config=configuration,
-        rapporteur=rapporteur,
-        resolveur=_resoudre_video_tiktok,
-        telechargeur=_telecharger_fichier,
-        appel_gemini=lambda *args, **kw: _appel_gemini_brut(*args, rapporteur=rapporteur, **kw),
-        intensite_transitions=requete.intensite_transitions,
-        voix_off=voix_off_path,
-        dossier_sources_livre=dossier_sources_livre,
-    )
-    # La construction a terminé toutes les validations visuelles nécessaires.
-    for candidate in selectionnees:
-        candidate["selected"] = True
-        candidate["validation_status"] = "validated"
-    await envoyer_script_et_video(script["hook"], script["corps"], resultat["path"])
-
-    # Livraison séparée : la vidéo reste muette, le script et la voix off partent à côté.
-    contexte.update(
-        statut="delivering", progress=92,
-        detail="Écriture du script et génération de la voix off",
-    )
-    # Le rendu est déjà terminé : on garde du temps pour Drive et la finalisation au
-    # lieu de laisser edge-tts consommer toute la limite globale du job.
-    budget_livraison = contexte.restant() - LIVRAISON_RESERVE
-    try:
-        livraison = await livrer_script_et_voix(
-            script, seed_infos, noms, budget=budget_livraison
+            duree_reference = float(seed_infos.get("duration") or 0)
+        except (TypeError, ValueError):
+            duree_reference = 0.0
+        selectionnees = _reduire_selon_estimation(
+            selectionnees, configuration, plafond_reel, duree_reference=duree_reference
         )
-    except Exception as exc:  # noqa: BLE001 - protection finale d'un rendu déjà prêt
-        logger.exception("[RsT] livraison complémentaire impossible")
-        livraison = {
-            "livraison_erreur": f"Livraison du script et de la voix off impossible : {exc}",
-            "script_url": "", "script_nom": "", "script_erreur": "",
-            "voix_url": "", "voix_nom": "", "voix_erreur": "",
-        }
+        # Une candidate n'est pas affichée comme « retenue » pendant que Gemini et
+        # FFprobe valident encore ses plans. Le statut est publié provisoirement ;
+        # `selected=True` n'est rétabli qu'après le montage réussi ci-dessous.
+        for candidate in trouves:
+            if candidate in selectionnees:
+                candidate["selected"] = False
+                candidate["validation_status"] = "awaiting_visual_ai"
+        if not selectionnees:
+            rejets = [str(c.get("rejet") or "raison inconnue") for c in trouves if not c.get("selected")]
+            detail = " ; ".join(rejets[:6]) if rejets else "durées hors limites"
+            raise ErreurApp(
+                "Aucune vidéo trouvée n'est exploitable pour le montage. "
+                f"Principaux rejets : {detail}."
+            )
+        noms_couverts = sorted({s["nom"] for s in selectionnees if s.get("nom")})
+        budget_restant = max(0, int(contexte.restant()))
+        contexte.update(
+            statut="selecting", progress=44,
+            detail=(
+                f"Budget restant : {budget_restant} s — "
+                f"{len(selectionnees)} candidate(s) en validation sur {len(trouves)} trouvée(s)"
+                + (f" — {len(noms_couverts)}/{len(noms)} nom(s) couvert(s)" if noms else "")
+            ),
+            found_videos=trouves, search_queries=requetes_reelles, noms=noms, sujet=sujet,
+            plafond_reel=plafond_reel,
+        )
+        resolution = "1080" if (requete.mode == "qualite" and CONFIG.autoriser_export_1080) else "720"
+        contexte.checkpoint_sauvegarder("selection", {
+            "selectionnees": selectionnees, "trouves": trouves, "resolution": resolution,
+            "configuration": configuration, "plafond_reel": plafond_reel,
+            "noms_couverts": noms_couverts, "budget_restant": budget_restant,
+        })
+    if not _reprendre_montage:
+        rapporteur = _rapporteur_decale(contexte, 45.0, 0.45)
 
-    # Organisation locale de la livraison : dossier « vidéo N » (vidéo + script +
-    # voix + infos.json) et dossier « sources/vidéo N » (vidéos téléchargées).
-    manifest = _organiser_livraison_locale(
-        dossier_videos_livre, dossier_sources_livre,
-        Path(resultat["path"]) if resultat.get("path") else None,
-        script, livraison,
-        {
-            "hook": script.get("hook", ""),
-            "sujet": (sujet or {}).get("sujet", ""),
-            "seed": seed_infos.get("url", ""),
-        },
-    )
+        # Générer la voix off via Edge-TTS si un nom de voix est fourni (pas un hash).
+        voix_off_path = None
+        valeur_voix = str(requete.voix_off or "").strip()
+        if valeur_voix and not re.fullmatch(r"[a-f0-9]{32}(\.[a-z0-9]{1,5})?", valeur_voix):
+            base = uuid.uuid4().hex
+            chemin_mp3 = DOSSIER_VIDEOS / f"{base}.mp3"
+            try:
+                await synthetiser_voix_off(
+                    texte_a_dire(script), chemin_mp3, budget=budget_restant,
+                    voix=valeur_voix,
+                )
+                voix_off_path = chemin_mp3
+                logger.info("[RsT] voix off générée : %s (%s)", chemin_mp3.name, valeur_voix)
+            except ErreurApp as exc:
+                logger.warning("[RsT] génération voix off échouée : %s", exc)
+        elif valeur_voix:
+            voix_off_path = _resoudre_voix_off(session_id, valeur_voix)
+
+        # Organisation de la livraison en dossiers AVANT l'envoi Drive :
+        #   videos/vidéo N/     → la vidéo finale + le script + la voix + infos.json
+        #   sources/vidéo N/    → copies des vidéos sources téléchargées
+        numero_livraison = _prochain_numero_dossier_video()
+        dossier_videos_livre = DOSSIER_VIDEOS / f"vidéo {numero_livraison}"
+        dossier_sources_livre = DOSSIER_SOURCES / f"vidéo {numero_livraison}"
+        dossier_videos_livre.mkdir(parents=True, exist_ok=True)
+        dossier_sources_livre.mkdir(parents=True, exist_ok=True)
+
+        resultat = await construire_montage_professionnel(
+            liens=[candidate["url"] for candidate in selectionnees],
+            # La vidéo de départ sert de RÉFÉRENCE DE STYLE (rythme, durée des plans,
+            # sous-titres, transitions) — jamais de contenu : ses images, son logo et
+            # son watermark ne sont pas réutilisés. Inaccessible ? Style par défaut.
+            lien_reference=lien,
+            reference_optionnelle=True,
+            hook=script["hook"].strip(),
+            corps=script["corps"].strip(),
+            resolution=resolution,
+            style_sous_titres="classique",
+            config=configuration,
+            rapporteur=rapporteur,
+            resolveur=_resoudre_video_tiktok,
+            telechargeur=_telecharger_fichier,
+            appel_gemini=lambda *args, **kw: _appel_gemini_brut(*args, rapporteur=rapporteur, **kw),
+            intensite_transitions=requete.intensite_transitions,
+            voix_off=voix_off_path,
+            dossier_sources_livre=dossier_sources_livre,
+        )
+        # La construction a terminé toutes les validations visuelles nécessaires.
+        for candidate in selectionnees:
+            candidate["selected"] = True
+            candidate["validation_status"] = "validated"
+        await envoyer_script_et_video(script["hook"], script["corps"], resultat["path"])
+        contexte.checkpoint_sauvegarder("montage", {
+            "path": str(resultat.get("path")), "numero_livraison": numero_livraison,
+            "dossier_videos_livre": str(dossier_videos_livre),
+            "dossier_sources_livre": str(dossier_sources_livre),
+        })
+
+    if not _reprendre_livraison:
+        # Livraison séparée : la vidéo reste muette, le script et la voix off partent à côté.
+        contexte.update(
+            statut="delivering", progress=92,
+            detail="Écriture du script et génération de la voix off",
+        )
+        # Le rendu est déjà terminé : on garde du temps pour Drive et la finalisation au
+        # lieu de laisser edge-tts consommer toute la limite globale du job.
+        budget_livraison = contexte.restant() - LIVRAISON_RESERVE
+        try:
+            livraison = await livrer_script_et_voix(
+                script, seed_infos, noms, budget=budget_livraison
+            )
+        except Exception as exc:  # noqa: BLE001 - protection finale d'un rendu déjà prêt
+            logger.exception("[RsT] livraison complémentaire impossible")
+            livraison = {
+                "livraison_erreur": f"Livraison du script et de la voix off impossible : {exc}",
+                "script_url": "", "script_nom": "", "script_erreur": "",
+                "voix_url": "", "voix_nom": "", "voix_erreur": "",
+            }
+
+        # Organisation locale de la livraison : dossier « vidéo N » (vidéo + script +
+        # voix + infos.json) et dossier « sources/vidéo N » (vidéos téléchargées).
+        manifest = _organiser_livraison_locale(
+            dossier_videos_livre, dossier_sources_livre,
+            Path(resultat["path"]) if resultat.get("path") else None,
+            script, livraison,
+            {
+                "hook": script.get("hook", ""),
+                "sujet": (sujet or {}).get("sujet", ""),
+                "seed": seed_infos.get("url", ""),
+            },
+        )
+        contexte.checkpoint_sauvegarder("livraison", {
+            "livraison": livraison, "manifest": manifest,
+        })
 
     resultat.update(
         script=script, found_videos=trouves, search_queries=requetes_reelles,
@@ -5557,6 +5638,10 @@ JOB_INDEX: dict[str, str] = {}
 JOB_SEMAPHORE = asyncio.Semaphore(1)
 DUREE_VIE_JOB = 6 * 60 * 60
 
+# Ordre des étapes du pipeline RsT pour la reprise : un checkpoint « accompli »
+# sur une étape implique que toutes les étapes précédentes sont aussi accomplies.
+_RANGE_ETAPES = ("analyse", "recherche", "selection", "montage", "livraison")
+
 
 class ContexteJob:
     def __init__(self, job_id: str, job: dict[str, Any], delai: Optional[float] = None) -> None:
@@ -5586,6 +5671,37 @@ class ContexteJob:
     def rapporteur(self) -> Rapporteur:
         return Rapporteur(self.update, self.annule, self.restant)
 
+    # ---- Reprise après un redémarrage du conteneur (spin-down / éjection) ----
+    def checkpoint_charger(self) -> dict[str, Any]:
+        cp = self.job.get("checkpoint")
+        return cp if isinstance(cp, dict) else {}
+
+    def checkpoint_sauvegarder(self, etape: str, etat: dict[str, Any]) -> None:
+        """Enregistre un point de reprise et le persiste IMMÉDIATEMENT sur disque.
+
+        La persistance immédiate est cruciale : si le conteneur est éjecté ou
+        mis en veille entre deux étapes, le dernier checkpoint écrit est celui
+        qui sera lu au redémarrage pour reprendre le job.
+        """
+        cp = self.job.setdefault("checkpoint", {"etapes": {}, "reprise_etape": ""})
+        etapes = cp.setdefault("etapes", {})
+        etapes[etape] = etat
+        cp["reprise_etape"] = etape
+        self.job["checkpoint"] = cp
+        _sauvegarder_jobs()
+
+    def reprendre_depasse(self, etape: str) -> bool:
+        """True si une étape déjà accomplie est à cette position ou plus avancée.
+
+        Si True, l'étape `etape` (et toutes les étapes avant elle) ont déjà été
+        faites : il faut les restaurer depuis le checkpoint et les sauter.
+        """
+        cp = self.checkpoint_charger()
+        achevee = str(cp.get("reprise_etape") or "")
+        if not achevee or etape not in _RANGE_ETAPES or achevee not in _RANGE_ETAPES:
+            return False
+        return _RANGE_ETAPES.index(achevee) >= _RANGE_ETAPES.index(etape)
+
 
 
 def _fichier_jobs() -> Path:
@@ -5613,18 +5729,21 @@ def _charger_jobs() -> None:
         with open(fichier, "r", encoding="utf-8") as f:
             donnees = json.load(f)
         maintenant = time.time()
+        en_cours = {"queued", "running", "validating", "analysis", "analysing",
+                    "editing", "exporting", "selecting", "searching", "delivering"}
         for identifiant, job in donnees.get("jobs", {}).items():
             status = job.get("status", "")
-            if status in {"queued", "running", "validating", "analysing", "editing", "exporting", "completed"}:
-                # Un job en cours au moment du spin-down ne peut pas reprendre :
-                # la tâche asyncio a été tuée. On le marque comme interrompu.
-                if status in {"queued", "running", "validating", "analysing", "editing", "exporting"}:
-                    job["status"] = "interrupted"
-                    job["detail"] = "Job interrompu par un restart du serveur (spin-down Render). Créez un nouveau job."
-                    job["error"] = "Container restarted during job execution"
-                    job["updated_at"] = time.monotonic()
-                    job["updated_at_unix"] = maintenant
-                JOBS[identifiant] = job
+            if status in en_cours:
+                # Un job en cours au moment du redémarrage : la tâche asyncio a été
+                # tuée, MAIS le checkpoint et les artefacts produits sont intacts.
+                # On le remet en file (« resuming ») : au démarrage, _relancer_jobs_interrompus
+                # le relance et _produire_rst reprend à la dernière étape accomplie.
+                job["status"] = "resuming"
+                job["detail"] = "Reprise du job après redémarrage du serveur — reprise de la dernière étape accomplie."
+                job["updated_at"] = time.monotonic()
+                job["updated_at_unix"] = maintenant
+                job.pop("error", None)
+            JOBS[identifiant] = job
         for empreinte, identifiant in donnees.get("index", {}).items():
             if identifiant in JOBS:
                 JOB_INDEX[empreinte] = identifiant
@@ -5637,6 +5756,7 @@ def _charger_jobs() -> None:
 async def _demarrage_app() -> None:
     """Restaure les jobs persistés au démarrage après un spin-down Render."""
     _charger_jobs()
+    _relancer_jobs_interrompus()
 
 
 def _purger_jobs() -> None:
@@ -5923,6 +6043,79 @@ async def _keep_alive_job(contexte: "ContexteJob") -> None:
         return
 
 
+# Reconstruction des fabriques de job pour la reprise après redémarrage du
+# conteneur. Le payload du job est stocké à la création, ce qui permet de
+# reconstituer exactement la requête et de relancer le pipeline.
+_TYPES_JOB_FABRIQUE: dict[str, tuple[Any, Any, bool]] = {
+    "analyser": (RequeteAnalyser, _produire_analyser, False),
+    "video": (RequeteVideo, _produire_video, True),
+    "ia-video": (RequeteIaVideo, _produire_ia_video, True),
+    "montage": (RequeteMontage, _produire_montage, True),
+    "sst": (RequeteSst, _produire_sst, True),
+    "rst": (RequeteRst, _produire_rst, True),
+    "reference": (RequeteReference, _produire_reference, False),
+}
+
+
+def _reconstruire_fabrique(job: dict[str, Any]):
+    """Reconstruit la fabrique de job à partir de la requête stockée.
+
+    Pour un job interrompu, permet de relancer le pipeline au redémarrage du
+    conteneur. Retourne None si la reconstruction est impossible.
+    """
+    payload = job.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    type_job = str(job.get("type", ""))
+    entry = _TYPES_JOB_FABRIQUE.get(type_job)
+    if not entry:
+        return None
+    modele_classe, produit, besoin_session = entry
+    try:
+        requete = modele_classe(**payload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Job] requête non reconstructible pour %s : %s", type_job, exc)
+        return None
+    session_id = str(job.get("owner", ""))
+    if besoin_session:
+        return lambda contexte: produit(requete, contexte, session_id)
+    return lambda contexte: produit(requete, contexte)
+
+
+def _relancer_jobs_interrompus() -> None:
+    """Relance au démarrage tous les jobs interrompus par un redémarrage du conteneur.
+
+    Chaque job reprend depuis son dernier checkpoint (dernière étape accomplie)
+    grâce à _produire_rst, qui saute les étapes déjà faites.
+    """
+    try:
+        cibles = [
+            (identifiant, job) for identifiant, job in JOBS.items()
+            if job.get("status") in {"resuming", "queued", "running"}
+        ]
+        for identifiant, job in cibles:
+            fabrique = _reconstruire_fabrique(job)
+            if fabrique is None:
+                job["status"] = "interrupted"
+                job["detail"] = "Job interrompu sans requête reconstructible. Créez un nouveau job."
+                job["error"] = "Job interrompu sans données de reprise"
+                logger.warning("[Job] %s non relancé : fabrique non reconstructible", identifiant)
+                continue
+            owner = str(job.get("owner", ""))
+            job["status"] = "queued"
+            job["detail"] = "Reprise du job après redémarrage du serveur"
+            job["updated_at"] = time.monotonic()
+            job["updated_at_unix"] = time.time()
+            JOB_TASKS[identifiant] = asyncio.create_task(
+                _executer_job(identifiant, fabrique, owner)
+            )
+            logger.info("Job repris après redémarrage : %s", identifiant)
+        if cibles:
+            _sauvegarder_jobs()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Échec relance des jobs interrompus : %s", exc)
+
+
 async def _executer_job(job_id: str, fabrique, session_id: str) -> None:
     job = JOBS[job_id]
     contexte = ContexteJob(job_id, job)
@@ -6048,6 +6241,10 @@ def _demarrer_job(
         "created_at": maintenant, "updated_at": maintenant,
         "created_at_unix": time.time(), "updated_at_unix": time.time(),
         "source_errors": [], "sources": [],
+        # La requête est stockée pour pouvoir reconstruire le fabrique si le
+        # conteneur redémarre en cours de job (reprise depuis le checkpoint).
+        "payload": donnees,
+        "checkpoint": {"etapes": {}, "reprise_etape": ""},
         "drive": {"status": "pending"}, "fingerprint": empreinte,
     }
     JOB_INDEX[empreinte] = job_id
@@ -6915,7 +7112,8 @@ async def etat_job(job_id: str, request: Request) -> dict[str, Any]:
     job = _job_autorise(job_id, request)
     return {
         key: value for key, value in job.items()
-        if key not in {"created_at", "updated_at", "owner", "fingerprint", "cancel_requested"}
+        if key not in {"created_at", "updated_at", "owner", "fingerprint",
+                       "cancel_requested", "payload", "checkpoint"}
     }
 
 
