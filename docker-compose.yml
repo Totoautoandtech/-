@@ -1,0 +1,24 @@
+# Déploiement Docker de Vesper — pour Oracle Cloud (et tout hôte Docker).
+# Utilisation :
+#   1. Copier .env.example en .env et remplir les clés.
+#   2. docker compose up -d --build
+# Le disque (videos/, travail/, sources/) est persistant : survie aux redémarrages.
+
+services:
+  vesper:
+    build: .
+    image: vesper-video-generator
+    container_name: vesper
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    # Les variables se prennent du fichier .env (cf. .env.example).
+    env_file:
+      - .env
+    environment:
+      - PORT=8000
+    volumes:
+      # Persistance : les vidéos finales, le travail et les sources restent sur le disque.
+      - ./videos:/app/videos
+      - ./travail:/app/travail
+      - ./sources:/app/sources

@@ -1,0 +1,34 @@
+# Configuration Fly.io pour Vesper — déploiement depuis GitHub, disque persistant.
+# Docs : https://fly.io/docs/
+#
+# Utilisation (sur ton poste, avec la CLI Fly) :
+#   fly auth login
+#   fly launch          # détecte ce fichier + le Dockerfile, crée l'app
+#   fly deploy          # build + déploie
+#   git push origin main → déploiement auto via GitHub (voir DEPLOY_FLY.md).
+
+app = "vesper-video-generator"
+primary_region = "cdg"   # Paris (proche de toi)
+
+[build]
+  # Fly builde l'image depuis le Dockerfile à la racine.
+  image = "vesper-video-generator"
+
+[env]
+  PORT = "8000"
+
+[services]
+  http =
+    ports = ["8000:8000"]
+    protocol = "tcp"
+    # Garde la machine allumée : un job vidéo ne doit pas être interrompu.
+    auto_stop_machines = false
+    auto_start_machines = true
+    min_machines_running = 1
+
+# Disque persistant : les vidéos finales, le travail et les sources survivent
+# aux redémarrages (contrairement au disque éphèmere de Render).
+[volumes]
+  videos  = { size = 10, mount_path = "/app/videos" }
+  sources = { size = 10, mount_path = "/app/sources" }
+  travail = { size = 3,  mount_path = "/app/travail" }
