@@ -4104,11 +4104,28 @@ async def _produire_rst(
     # reprendre à « montage » ni « livraison » : on repasse au dernier checkpoint fiable.
     if _reprise in {"montage", "livraison"}:
         _chemin_montage = (_etat.get("montage") or {}).get("path")
+        _nom_montage = Path(str(_chemin_montage)).name if _chemin_montage else ""
         if not _chemin_montage or not Path(str(_chemin_montage)).exists():
-            _reprise = "selection" if "selection" in _etat else ""
-            _cp["reprise_etape"] = _reprise
-            contexte.job["checkpoint"] = _cp
-            contexte.update(detail="Le rendu précédent a été perdu — re-exécution du montage.")
+            # Le mp4 local a été perdu (disque éphèmere Render). On tente de le
+            # récupérer depuis Supabase avant de re-faire le montage.
+            _recupere = False
+            if SUPABASE_URL and _nom_montage:
+                _brut = await _supabase_telecharger(f"videos/{_nom_montage}")
+                if _brut:
+                    _chemin = Path(str(_chemin_montage))
+                    _chemin.parent.mkdir(parents=True, exist_ok=True)
+                    _chemin.write_bytes(_brut)
+                    _recupere = True
+                    logger.info("[RsT] mp4 récupéré depuis Supabase : %s", _chemin)
+            if _recupere:
+                # Le mp4 est récupéré : on garde « montage »/« livraison » comme point
+                # de reprise (le mp4 est de nouveau disponible localement).
+                pass
+            else:
+                _reprise = "selection" if "selection" in _etat else ""
+                _cp["reprise_etape"] = _reprise
+                contexte.job["checkpoint"] = _cp
+                contexte.update(detail="Le rendu précédent a été perdu — re-exécution du montage.")
     _reprendre_recherche = _reprise in {"recherche", "selection", "montage", "livraison"}
     _reprendre_selection = _reprise in {"selection", "montage", "livraison"}
     _reprendre_montage = _reprise in {"montage", "livraison"}
@@ -4622,6 +4639,16 @@ async def _produire_rst(
             candidate["selected"] = True
             candidate["validation_status"] = "validated"
         await envoyer_script_et_video(script["hook"], script["corps"], resultat["path"])
+        # Le mp4 est le produit lourd : on le met sur Supabase pour qu'il survive
+        # à un redémarrage Render (disque local éphèmere).
+        if SUPABASE_URL and resultat.get("path"):
+            try:
+                await _supabase_televerser(
+                    f"videos/{Path(resultat['path']).name}",
+                    Path(resultat["path"]).read_bytes(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Échec sync mp4 vers Supabase : %s", exc)
         contexte.checkpoint_sauvegarder("montage", {
             "path": str(resultat.get("path")), "numero_livraison": numero_livraison,
             "dossier_videos_livre": str(dossier_videos_livre),
@@ -5695,6 +5722,14 @@ class ContexteJob:
         cp["reprise_etape"] = etape
         self.job["checkpoint"] = cp
         _sauvegarder_jobs()
+        if SUPABASE_URL:
+            # Le checkpoint doit survivre au redémarrage Render : on le synchronise
+            # vers Supabase dès qu'une étape est accomplie (fire-and-forget).
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(_sauvegarder_jobs_externe())
+            except RuntimeError:
+                pass  # pas de loop actif (par exemple lors de l'import)
 
     def reprendre_depasse(self, etape: str) -> bool:
         """True si une étape déjà accomplie est à cette position ou plus avancée.
@@ -5708,6 +5743,106 @@ class ContexteJob:
             return False
         return _RANGE_ETAPES.index(achevee) >= _RANGE_ETAPES.index(etape)
 
+
+
+# ---- Stockage externe persistant (Render : disque local éphèmere) ----
+# Sur Render Free, le disque du conteneur est effacé à chaque redémarrage : le
+# checkpoint des jobs et le mp4 final ne survivent pas localement. Quand
+# SUPABASE_URL est configuré (gratuit, sans carte), on synchronise le snapshot
+# des jobs (checkpoints) ET le mp4 final vers Supabase Storage : après un
+# redémarrage de Render, le checkpoint et le mp4 sont toujours là, le job
+# reprend au dernier point accompli.
+SUPABASE_URL = _env("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = _env("SUPABASE_KEY", "").strip()
+SUPABASE_BUCKET = _env("SUPABASE_BUCKET", "vesper").strip()
+SUPABASE_SERVICE_KEY = _env("SUPABASE_SERVICE_KEY", "").strip()
+
+
+def _supabase_url_objet(nom: str) -> str:
+    return f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{nom}"
+
+
+async def _supabase_televerser(nom: str, donnees: bytes) -> bool:
+    """Téléverse un objet dans Supabase Storage. True si ok."""
+    if not SUPABASE_URL or not SUPABASE_KEY or not SUPABASE_BUCKET:
+        return False
+    cle = SUPABASE_SERVICE_KEY or SUPABASE_KEY
+    entetes = {
+        "Authorization": f"Bearer {cle}", "apikey": cle,
+        "Content-Type": "application/octet-stream",
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.put(
+                _supabase_url_objet(nom), data=donnees, entetes=entetes,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                if resp.status not in (200, 201):
+                    logger.warning("Supabase PUT %s → HTTP %s", nom, resp.status)
+                    return False
+                return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Échec téléversement Supabase %s : %s", nom, exc)
+        return False
+
+
+async def _supabase_telecharger(nom: str) -> Optional[bytes]:
+    """Télécharge un objet de Supabase Storage. None si absent/échec."""
+    if not SUPABASE_URL or not SUPABASE_KEY or not SUPABASE_BUCKET:
+        return None
+    cle = SUPABASE_SERVICE_KEY or SUPABASE_KEY
+    entetes = {"Authorization": f"Bearer {cle}", "apikey": cle}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                _supabase_url_objet(nom), entetes=entetes,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.read()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Échec téléchargement Supabase %s : %s", nom, exc)
+        return None
+
+
+async def _sauvegarder_jobs_externe() -> None:
+    """Synchronise le snapshot des jobs vers Supabase (survit aux redémarrages Render)."""
+    try:
+        donnees = json.dumps(
+            {"jobs": JOBS, "index": JOB_INDEX}, ensure_ascii=False, default=str
+        ).encode("utf-8")
+        if await _supabase_televerser("jobs/jobs.json", donnees):
+            logger.info("Snapshot jobs synchronisé vers Supabase")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Échec sync jobs vers Supabase : %s", exc)
+
+
+async def _charger_jobs_externe() -> None:
+    """Restaure JOBS depuis Supabase (checkpoint qui a survécu au redémarrage Render)."""
+    try:
+        brut = await _supabase_telecharger("jobs/jobs.json")
+        if not brut:
+            return
+        donnees = json.loads(brut.decode("utf-8"))
+        maintenant = time.time()
+        en_cours = {"queued", "running", "validating", "analysing", "editing",
+                    "exporting", "selecting", "searching", "delivering"}
+        for identifiant, job in donnees.get("jobs", {}).items():
+            status = job.get("status", "")
+            if status in en_cours:
+                job["status"] = "resuming"
+                job["detail"] = "Reprise du job après redémarrage Render — checkpoint Supabase."
+                job["updated_at"] = time.monotonic()
+                job["updated_at_unix"] = maintenant
+                job.pop("error", None)
+            JOBS[identifiant] = job
+        for empreinte, identifiant in donnees.get("index", {}).items():
+            if identifiant in JOBS:
+                JOB_INDEX[empreinte] = identifiant
+        logger.info("Jobs restaurés depuis Supabase : %d", len(JOBS))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Échec chargement jobs depuis Supabase : %s", exc)
 
 
 def _fichier_jobs() -> Path:
@@ -5761,7 +5896,12 @@ def _charger_jobs() -> None:
 @app.on_event("startup")
 async def _demarrage_app() -> None:
     """Restaure les jobs persistés au démarrage après un spin-down Render."""
-    _charger_jobs()
+    if SUPABASE_URL:
+        # Render : le disque local est éphèmere. Le checkpoint durable est sur
+        # Supabase — on le charge en priorité (il a survécu au redémarrage).
+        await _charger_jobs_externe()
+    else:
+        _charger_jobs()
     _relancer_jobs_interrompus()
 
 
