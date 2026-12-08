@@ -192,8 +192,60 @@ def test_produire_rst_saute_recherche_quand_checkpoint_existe():
         app._organiser_livraison_locale = orig["_organiser_livraison_locale"]
 
 
+def test_supabase_checkpoint_roundtrip():
+    """Le snapshot des jobs est synchronisé vers Supabase et restauré après « restart »."""
+    saved = {}
+
+    async def faux_televerser(nom, donnees):
+        saved["nom"] = nom
+        saved["donnees"] = donnees
+        return True
+
+    async def faux_telecharger(nom):
+        if nom == saved.get("nom"):
+            return saved.get("donnees")
+        return None
+
+    app.SUPABASE_URL = "https://fake.supabase.co"
+    app.SUPABASE_KEY = "cle"
+    app.SUPABASE_BUCKET = "vesper"
+    orig_put, orig_get = app._supabase_televerser, app._supabase_telecharger
+    app._supabase_televerser = faux_televerser
+    app._supabase_telecharger = faux_telecharger
+    try:
+        job = {
+            "job_id": "dddddddddddddddddddddddddddddddd", "type": "rst", "owner": "sess",
+            "status": "running", "progress": 42, "detail": "recherche",
+            "checkpoint": {"etapes": {}, "reprise_etape": ""},
+        }
+        app.JOBS["dddddddddddddddddddddddddddddddd"] = job
+        ctx = app.ContexteJob("dddddddddddddddddddddddddddddddd", job)
+        ctx.checkpoint_sauvegarder("recherche", {"script": {"hook": "H"}, "noms": ["bmw"]})
+
+        async def _sync_et_recharge():
+            await app._sauvegarder_jobs_externe()
+            assert saved["nom"] == "jobs/jobs.json", "snapshot non envoyé à Supabase"
+            # Simule un redémarrage Render : disque local vide, checkpoint sur Supabase.
+            app.JOBS.clear()
+            app.JOB_INDEX.clear()
+            await app._charger_jobs_externe()
+            assert "dddddddddddddddddddddddddddddddd" in app.JOBS, "job non restauré depuis Supabase"
+            assert app.JOBS["dddddddddddddddddddddddddddddddd"]["status"] == "resuming"
+            assert app.JOBS["dddddddddddddddddddddddddddddddd"]["checkpoint"]["reprise_etape"] == "recherche"
+
+        asyncio.run(_sync_et_recharge())
+        print("OK checkpoint Supabase : sync vers l'extérieur + restauration après restart")
+    finally:
+        app._supabase_televerser = orig_put
+        app._supabase_telecharger = orig_get
+        app.SUPABASE_URL = ""
+        app.SUPABASE_KEY = ""
+        app.SUPABASE_BUCKET = "vesper"
+
+
 if __name__ == "__main__":
     test_checkpoint_persiste_et_charge()
     test_relancer_jobs_interrompus()
     test_produire_rst_saute_recherche_quand_checkpoint_existe()
+    test_supabase_checkpoint_roundtrip()
     print("\n✅ Tous les tests de reprise passent.")
