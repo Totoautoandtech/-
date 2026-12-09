@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "stitch": {
+      "url": "https://mcp.stitch.withgoogle.com/v1",
+      "headers": {
+        "Authorization": "Bearer ${STITCH_API_KEY}"
+      }
+    }
+  }
+}
