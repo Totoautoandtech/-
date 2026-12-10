@@ -50,7 +50,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import quote, quote_plus, unquote, urlencode, urlparse
+from urllib.parse import quote, quote_plus, unquote, urlencode, urlparse, urljoin
 
 import aiofiles
 import aiohttp
@@ -790,8 +790,139 @@ async def _resoudre_video_tiktok(session: aiohttp.ClientSession, url: str) -> st
     return lien
 
 
+# extension vidéos reconnues comme « lien direct » (sans passer par TikWM)
+_EXTENSIONS_VIDEO_DIRECT = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi")
+_RE_LIENS_DIRECTS = re.compile(
+    r"https?://[^\s\"'<>]+\.(?:mp4|mov|webm|m4v|mkv|avi)(?:\?[^\s\"'<>]*)?",
+    re.IGNORECASE,
+)
+
+
+def _est_lien_video_direct(url: str) -> bool:
+    """True si l'URL est déjà un fichier vidéo direct (on ne passe pas par TikWM)."""
+    parsee = urlparse(url.strip())
+    path = parsee.path.lower()
+    if any(path.endswith(ext) for ext in _EXTENSIONS_VIDEO_DIRECT):
+        return True
+    # un lien mp4 dans la requête (query) est aussi considéré comme direct
+    if re.search(r"\.mp4(?:\b|[?&])", parsee.query, re.IGNORECASE):
+        return True
+    return False
+
+
+async def _resoudre_source_directe(session: aiohttp.ClientSession, url: str) -> str:
+    """Resolveur « sans TikWM » :
+    - lien vidéo direct (mp4/mov/...) → renvoyé tel quel, téléchargé directement.
+    - lien TikTok → scraping de la page TikTok pour récupérer l'URL vidéo.
+    C'est le resolveur à privilégier quand TikWM est inaccessible (429 / IP limitée).
+    """
+    url = url.strip()
+    # 1) lien de vidéo direct : on le renvoie tel quel, pas de TikWM
+    if _est_lien_video_direct(url):
+        return url
+    # 2) lien TikTok : on scrape la page pour trouver l'URL vidéo, sans TikWM
+    if _RE_PAGE_TIKTOK.search(url) or _est_url_tiktok(url):
+        return await _extraire_video_tiktok_page(session, url)
+    # 3) autre lien : on tente le scraping générique, sinon on laisse passer
+    if url.startswith("http"):
+        return await _extraire_video_page(session, url)
+    raise ErreurApp("Lien source invalide.")
+
+
+async def _extraire_video_tiktok_page(session: aiohttp.ClientSession, url: str) -> str:
+    """Récupère l'URL vidéo directe d'une page TikTok par scraping (sans TikWM).
+
+    Parcourt le HTML de la page et cherche un lien vidéo direct (mp4/...).
+    TikTok expose souvent l'URL dans un <script> JSON ou un tag <video>/<source>.
+    """
+    url = _valider_url(url, "Lien TikTok")
+    try:
+        url = normaliser_lien_tiktok(url)
+    except ErreurMontage as exc:
+        raise ErreurApp(str(exc)) from exc
+
+    async def _appel():
+        try:
+            async with session.get(url, headers=ENTETES_TIKWM) as resp:
+                if resp.status != 200:
+                    raise ErreurApp(f"Page TikTok inaccessible ({resp.status})")
+                morceaux: list[bytes] = []
+                total = 0
+                async for bloc in resp.content.iter_chunked(64 * 1024):
+                    restant = TAILLE_MAX_PAGE_SOURCE - total
+                    if restant <= 0:
+                        break
+                    morceaux.append(bloc[:restant])
+                    total += min(len(bloc), restant)
+                return b"".join(morceaux).decode(resp.charset or "utf-8", errors="replace")
+        except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, aiohttp.ClientError) as exc:
+            raise ErreurApp(
+                "Page TikTok inaccessible depuis le serveur. Vérifie la connectivité "
+                "ou réessaie plus tard."
+            ) from exc
+
+    html = await _avec_retry(_appel, tentatives=2, etape="scraping TikTok")
+
+    # 1) chercher un lien vidéo direct dans le HTML brut (plus rapide)
+    m = _RE_LIENS_DIRECTS.search(html)
+    if m:
+        return m.group(0)
+
+    # 2) fallback : parcourir les tags <video>/<source> et le JSON injecté
+    soup = await asyncio.to_thread(BeautifulSoup, html, "html.parser")
+    for balise in soup.find_all(["video", "source"]):
+        src = balise.get("src")
+        if src and _est_lien_video_direct(src):
+            return src if src.startswith("http") else urljoin(url, src)
+    # TikTok injecte souvent le JSON dans un <script id="__UNIVERSAL_DATA...">
+    for script in soup.find_all("script"):
+        contenu = script.string or script.get_text() or ""
+        m = _RE_LIENS_DIRECTS.search(contenu)
+        if m:
+            return m.group(0)
+    raise ErreurApp(
+        "Impossible de récupérer la vidéo TikTok par scraping (aucun lien vidéo direct trouvé)."
+    )
+
+
+async def _extraire_video_page(session: aiohttp.ClientSession, url: str) -> str:
+    """Scraping générique d'une page : cherche un lien vidéo direct (mp4/...)."""
+    url = _valider_url(url, "Lien")
+
+    async def _appel():
+        try:
+            async with session.get(url, headers=ENTETES_TIKWM) as resp:
+                if resp.status != 200:
+                    raise ErreurApp(f"Page inaccessible ({resp.status})")
+                morceaux: list[bytes] = []
+                total = 0
+                async for bloc in resp.content.iter_chunked(64 * 1024):
+                    restant = TAILLE_MAX_PAGE_SOURCE - total
+                    if restant <= 0:
+                        break
+                    morceaux.append(bloc[:restant])
+                    total += min(len(bloc), restant)
+                return b"".join(morceaux).decode(resp.charset or "utf-8", errors="replace")
+        except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, aiohttp.ClientError) as exc:
+            raise ErreurApp(
+                "Page inaccessible depuis le serveur. Vérifie la connectivité "
+                "ou réessaie plus tard."
+            ) from exc
+
+    html = await _avec_retry(_appel, tentatives=2, etape="scraping page")
+    m = _RE_LIENS_DIRECTS.search(html)
+    if m:
+        return m.group(0)
+    soup = await asyncio.to_thread(BeautifulSoup, html, "html.parser")
+    for balise in soup.find_all(["video", "source"]):
+        src = balise.get("src")
+        if src and _est_lien_video_direct(src):
+            return src if src.startswith("http") else urljoin(url, src)
+    raise ErreurApp("Aucune vidéo directe exploitable trouvée sur cette page.")
+
+
 async def _telecharger_video_tiktok(session: aiohttp.ClientSession, url: str, destination: Path) -> Path:
-    lien_direct = await _resoudre_video_tiktok(session, url)
+    lien_direct = await _resoudre_source_directe(session, url)
     await _telecharger_fichier(session, lien_direct, destination)
     return destination
 
@@ -826,13 +957,19 @@ async def _extraire_texte_tiktok(session: aiohttp.ClientSession, url: str) -> st
             raise ErreurApp(f"TikWM : {message}")
         return donnees["data"]
 
-    donnees = await _avec_retry(
-        _appel, tentatives=2, etape="récupération TikTok",
-        retries_429=4, backoff_429=25.0,
-    )
+    try:
+        donnees = await _avec_retry(
+            _appel, tentatives=2, etape="récupération TikTok",
+            retries_429=2, backoff_429=10.0,
+        )
+    except (ErreurTikwm429, ErreurTikwm403) as exc:
+        # TikWM inaccessible (IP limitée / bloquée) : repli sur le scraping de la page TikTok.
+        logger.warning("TikWM inaccessible (%s) — repli scraping page TikTok.", exc)
+        return await _extraire_texte_page(session, url)
     titre = (donnees.get("title") or "").strip()
     if not titre:
-        raise ErreurApp("Cette vidéo TikTok n'a pas de légende exploitable comme source.")
+        # pas de légende via TikWM : repli scraping page
+        return await _extraire_texte_page(session, url)
     return titre
 
 
@@ -2568,7 +2705,7 @@ async def _analyser_sujet_visuel_captures(
     try:
         # Téléchargement de la vidéo TikTok
         source = dossier / "source_rst.mp4"
-        lien_direct = await _resoudre_video_tiktok(session, url_tiktok)
+        lien_direct = await _resoudre_source_directe(session, url_tiktok)
         await _telecharger_fichier(session, lien_direct, source)
 
         # Extraction de 4 captures réparties sur la vidéo (0s, 25%, 50%, 75%)
@@ -4660,7 +4797,7 @@ async def _produire_rst(
             style_sous_titres="classique",
             config=configuration,
             rapporteur=rapporteur,
-            resolveur=_resoudre_video_tiktok,
+            resolveur=_resoudre_source_directe,
             telechargeur=_telecharger_fichier,
             appel_gemini=lambda *args, **kw: _appel_gemini_brut(*args, rapporteur=rapporteur, **kw),
             intensite_transitions=requete.intensite_transitions,
@@ -4919,7 +5056,7 @@ async def analyser_exemple_entrainement(
 ) -> dict[str, Any]:
     """Télécharge un exemple, le fait regarder par Gemini et conserve tous ses signaux."""
     url = normaliser_lien_tiktok(url)
-    direct = await _resoudre_video_tiktok(session, url)
+    direct = await _resoudre_source_directe(session, url)
     with tempfile.TemporaryDirectory(prefix="profil-", dir=str(DOSSIER_TRAVAIL)) as dossier_str:
         dossier = Path(dossier_str)
         source = dossier / "source.mp4"
@@ -5420,7 +5557,7 @@ async def _produire_sst(requete: "RequeteSst", contexte: "ContexteJob", session_
             hook=script["hook"], corps=script["corps"], resolution="720",
             style_sous_titres="classique", config=configuration,
             rapporteur=rapporteur,
-            resolveur=_resoudre_video_tiktok, telechargeur=_telecharger_fichier,
+            resolveur=_resoudre_source_directe, telechargeur=_telecharger_fichier,
             appel_gemini=lambda *args, **kw: _appel_gemini_brut(*args, rapporteur=rapporteur, **kw),
             intensite_transitions=requete.intensite_transitions,
             voix_off=_resoudre_voix_off(session_id, requete.voix_off),
@@ -6144,7 +6281,7 @@ async def _produire_montage(
         style_sous_titres=requete.style,
         config=_configuration_montage(requete.mode),
         rapporteur=rapporteur,
-        resolveur=_resoudre_video_tiktok,
+        resolveur=_resoudre_source_directe,
         telechargeur=_telecharger_fichier,
         appel_gemini=lambda *args, **kw: _appel_gemini_brut(*args, rapporteur=rapporteur, **kw),
         intensite_transitions=requete.intensite_transitions,
@@ -7023,7 +7160,7 @@ async def diagnostic_montage(requete: RequeteDiagnosticMontage) -> dict[str, Any
     try:
         return await diagnostiquer_montage(
             requete.liens_videos, requete.lien_reference_style,
-            _configuration_montage(), _resoudre_video_tiktok,
+            _configuration_montage(), _resoudre_source_directe,
         )
     except ErreurMontage as exc:
         raise HTTPException(400, str(exc)) from exc
