@@ -4342,12 +4342,19 @@ async def _produire_rst(
         dossier_str = tempfile.mkdtemp(prefix="rst_visuel_", dir=str(DOSSIER_TRAVAIL))
         dossier = Path(dossier_str)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=75, connect=15)) as session:
-            donnees = await _donnees_tikwm(session, "/", {"url": lien, "hd": "1"})
-            legende = str(donnees.get("title") or "").strip()
+            try:
+                donnees = await _donnees_tikwm(session, "/", {"url": lien, "hd": "1"})
+                legende = str(donnees.get("title") or "").strip()
+                auteur = str((donnees.get("author") or {}).get("unique_id") or "").strip().lstrip("@")
+                identifiant_depart = str(donnees.get("id") or donnees.get("video_id") or "").strip()
+            except (ErreurTikwm429, ErreurTikwm403):
+                # TikWM inaccessible (IP limitée) : repli scraping pour la légende.
+                logger.warning("TikWM inaccessible — repli scraping légende TikTok.")
+                donnees = {}
+                legende = (await _extraire_texte_tiktok(session, lien)).strip()
+                auteur, identifiant_depart = "", ""
             if not legende:
                 raise ErreurApp("Cette vidéo TikTok n'a pas de légende exploitable comme point de départ.")
-            auteur = str((donnees.get("author") or {}).get("unique_id") or "").strip().lstrip("@")
-            identifiant_depart = str(donnees.get("id") or donnees.get("video_id") or "").strip()
 
             seed_infos = {
                 "url": lien, "title": legende[:200], "author": auteur,
