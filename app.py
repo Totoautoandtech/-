@@ -675,12 +675,17 @@ async def _avec_retry(fabrique, *, tentatives: int = 3, etape: str = "", retries
                 # 429 = limite de débit : attendre plus longtemps avant de réessayer
                 await asyncio.sleep(backoff_429 * essais_429)
                 continue
+            # repli 429 épuisé : ré-lever ErreurTikwm429 tel quel (pas d'enrobage ErreurApp),
+            # pour que les replis scraping en buru peuvent l'attraper.
             raise
         except Exception as exc:  # noqa: BLE001
             derniere = exc
             logger.warning("[%s] tentative %s/%s : %s", etape, essai, tentatives, exc)
             if essai < tentatives:
                 await asyncio.sleep(1.2 * essai)
+    if isinstance(derniere, ErreurTikwm429):
+        # Si le dernier echec etait un 429 (depassement du nombre de retries), on le re-leve tel quel.
+        raise derniere
     raise ErreurApp(f"Échec de l'étape « {etape} » : {derniere}") from derniere
 
 
