@@ -1974,6 +1974,7 @@ async def construire_montage_professionnel(
     intensite_transitions: int = 2,
     voix_off: Optional[Path] = None,
     reference_optionnelle: bool = False,
+    dossier_sources_livre: Optional[Path] = None,
 ) -> dict[str, Any]:
     debut_global = time.monotonic()
     propres, erreurs_forme, doublons = normaliser_liens_tiktok(liens)
@@ -2090,6 +2091,15 @@ async def construire_montage_professionnel(
                     sources[nom] = chemin
                     metadonnees[nom] = {**infos_locales, "url": url, "index": index}
                     rapports[index].update(status="downloaded", **infos_locales)
+                    # Garde une copie de la source téléchargée dans le dossier de
+                    # livraison persistant (le dossier temporaire est effacé à la fin).
+                    if dossier_sources_livre is not None:
+                        try:
+                            shutil.copy2(chemin, dossier_sources_livre / f"{nom}.mp4")
+                        except OSError as exc:
+                            logger.warning(
+                                "[montage] copie de la source %s impossible : %s", nom, exc
+                            )
                 except Exception as exc:
                     chemin.unlink(missing_ok=True)
                     rapports[index].update(status="error", error=str(exc))
@@ -2106,6 +2116,16 @@ async def construire_montage_professionnel(
                 rapporteur.update("downloading", 34, "Téléchargement de la référence de style")
                 try:
                     await telechargeur(session, reference_direct, reference_path)
+                    # Garde une copie de la référence de style dans le dossier de livraison.
+                    if dossier_sources_livre is not None:
+                        try:
+                            shutil.copy2(
+                                reference_path, dossier_sources_livre / "reference_style.mp4"
+                            )
+                        except OSError as exc:
+                            logger.warning(
+                                "[montage] copie de la référence impossible : %s", exc
+                            )
                 except Exception as exc:
                     if reference_optionnelle:
                         reference_path.unlink(missing_ok=True)
