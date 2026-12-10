@@ -654,13 +654,27 @@ class ErreurTikwm403(ErreurApp):
     """Erreur 403 renvoyée par TikWM signalant le blocage de la plage IP du serveur."""
 
 
-async def _avec_retry(fabrique, *, tentatives: int = 3, etape: str = ""):
+class ErreurTikwm429(ErreurApp):
+    """Erreur 429 renvoyée par TikWM : limite de débit atteinte (souvent IP partagée)."""
+
+
+async def _avec_retry(fabrique, *, tentatives: int = 3, etape: str = "", retries_429: int = 0, backoff_429: float = 20.0):
     derniere: Optional[Exception] = None
+    essais_429 = 0
     for essai in range(1, tentatives + 1):
         try:
             return await fabrique()
         except ErreurTikwm403:
             # 403 = IP bloquée, réessayer depuis la même IP est inutile
+            raise
+        except ErreurTikwm429 as exc:
+            derniere = exc
+            essais_429 += 1
+            logger.warning("[%s] limite TikWM 429 (tentative %s, backoff long)", etape, essais_429)
+            if retries_429 and essais_429 <= retries_429:
+                # 429 = limite de débit : attendre plus longtemps avant de réessayer
+                await asyncio.sleep(backoff_429 * essais_429)
+                continue
             raise
         except Exception as exc:  # noqa: BLE001
             derniere = exc
@@ -744,6 +758,10 @@ async def _resoudre_video_tiktok(session: aiohttp.ClientSession, url: str) -> st
         try:
             async with asyncio.timeout(CONFIG.delai_tikwm):
                 async with session.get(f"{TIKWM_API_BASE}/", params={"url": url, "hd": "1"}, headers=ENTETES_TIKWM) as resp:
+                    if resp.status == 403:
+                        raise ErreurTikwm403("TikWM inaccessible (403)")
+                    if resp.status == 429:
+                        raise ErreurTikwm429("TikWM inaccessible (429)")
                     if resp.status != 200:
                         raise ErreurApp(f"TikWM inaccessible ({resp.status})")
                     try:
@@ -762,7 +780,10 @@ async def _resoudre_video_tiktok(session: aiohttp.ClientSession, url: str) -> st
             raise ErreurApp(f"TikWM : {message}")
         return donnees["data"]
 
-    donnees = await _avec_retry(_appel, tentatives=2, etape="résolution TikTok")
+    donnees = await _avec_retry(
+        _appel, tentatives=2, etape="résolution TikTok",
+        retries_429=4, backoff_429=25.0,
+    )
     lien = donnees.get("play") or donnees.get("wmplay")
     if not lien:
         raise ErreurApp("Impossible de résoudre cette vidéo TikTok.")
@@ -785,6 +806,10 @@ async def _extraire_texte_tiktok(session: aiohttp.ClientSession, url: str) -> st
     async def _appel():
         try:
             async with session.get(f"{TIKWM_API_BASE}/", params={"url": url, "hd": "1"}, headers=ENTETES_TIKWM) as resp:
+                if resp.status == 403:
+                    raise ErreurTikwm403("TikWM inaccessible (403)")
+                if resp.status == 429:
+                    raise ErreurTikwm429("TikWM inaccessible (429)")
                 if resp.status != 200:
                     raise ErreurApp(f"TikWM inaccessible ({resp.status})")
                 try:
@@ -801,7 +826,10 @@ async def _extraire_texte_tiktok(session: aiohttp.ClientSession, url: str) -> st
             raise ErreurApp(f"TikWM : {message}")
         return donnees["data"]
 
-    donnees = await _avec_retry(_appel, tentatives=2, etape="récupération TikTok")
+    donnees = await _avec_retry(
+        _appel, tentatives=2, etape="récupération TikTok",
+        retries_429=4, backoff_429=25.0,
+    )
     titre = (donnees.get("title") or "").strip()
     if not titre:
         raise ErreurApp("Cette vidéo TikTok n'a pas de légende exploitable comme source.")
@@ -3226,6 +3254,8 @@ async def _donnees_tikwm(session: aiohttp.ClientSession, chemin: str, params: di
             async with session.get(url, params=params, headers=ENTETES_TIKWM) as resp:
                 if resp.status == 403:
                     raise ErreurTikwm403("TikWM inaccessible (403)")
+                if resp.status == 429:
+                    raise ErreurTikwm429("TikWM inaccessible (429)")
                 if resp.status != 200:
                     raise ErreurApp(f"TikWM inaccessible ({resp.status})")
                 try:
@@ -3238,7 +3268,10 @@ async def _donnees_tikwm(session: aiohttp.ClientSession, chemin: str, params: di
                 "ou réessaie plus tard."
             ) from exc
 
-    donnees = await _avec_retry(_appel, tentatives=2, etape=f"TikWM {chemin}")
+    donnees = await _avec_retry(
+        _appel, tentatives=2, etape=f"TikWM {chemin}",
+        retries_429=4, backoff_429=25.0,
+    )
     if not isinstance(donnees, dict) or donnees.get("code") != 0 or "data" not in donnees:
         message = donnees.get("msg", "réponse invalide") if isinstance(donnees, dict) else "réponse invalide"
         raise ErreurApp(f"TikWM : {message}")
