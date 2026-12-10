@@ -815,24 +815,25 @@ def _est_lien_video_direct(url: str) -> bool:
     return False
 
 
-# API gratuite de download TikTok (Cloudflare Workers, sans clé).
+# API gratuite de download TikTok (sans clé, anonyme).
 # Elle récupère le mp4 depuis ses propres serveurs : TikTok ne bloque pas cette IP,
 # contrairement à l'IP datacenter partagée de Render Free. C'est le contournement
 # fiable du 429 TikWM + du blocage direct de la page TikTok depuis Render.
-_API_TIKTOK_DOWNLOAD = "https://tdownv4.sl-bjs.workers.dev/"
+# (La précédente API Cloudflare Workers tdownv4.sl-bjs.workers.dev étant HS.)
+_API_TIKTOK_DOWNLOAD = "https://download-tktk-video.drummerduck.com/api/extract"
 
 
 async def _api_download_tiktok(session: aiohttp.ClientSession, url: str) -> dict:
     """Appel l'API gratuite (sans clé) qui renvoie le mp4 direct + métadonnées.
 
-    Renvoie un dict avec au moins : download_url, title, author, video_id, duration.
-    TikTok ne bloque pas cette API (Cloudflare Workers), donc on contourne le
-    blocage de l'IP datacenter de Render.
+    Renvoie un dict normalisé avec : download_url, title, author, video_id, duration.
+    TikTok ne bloque pas cette API (elle agit depuis ses propres serveurs), donc on
+    contourne le blocage de l'IP datacenter de Render.
     """
     async def _appel():
         try:
             async with session.get(
-                _API_TIKTOK_DOWNLOAD, params={"down": url}, headers=ENTETES_TIKWM
+                _API_TIKTOK_DOWNLOAD, params={"url": url}, headers=ENTETES_TIKWM
             ) as resp:
                 if resp.status == 429:
                     raise ErreurTikwm429("API TikTok inaccessible (429)")
@@ -848,10 +849,32 @@ async def _api_download_tiktok(session: aiohttp.ClientSession, url: str) -> dict
                 "ou réessaie plus tard."
             ) from exc
 
-    donnees = await _avec_retry(_appel, tentatives=2, etape="API TikTok download")
-    if not isinstance(donnees, dict) or not donnees.get("download_url"):
+    reponse = await _avec_retry(_appel, tentatives=2, etape="API TikTok download")
+    if not isinstance(reponse, dict) or not reponse.get("ok"):
+        erreur = reponse.get("error") if isinstance(reponse, dict) else None
+        message = (erreur.get("message") if isinstance(erreur, dict) else None) or "réponse invalide"
+        raise ErreurApp(f"API TikTok : {message}")
+    data = reponse.get("data") or {}
+    media = data.get("media") or []
+    variant = None
+    duration_ms = None
+    if media and isinstance(media[0], dict):
+        variants = media[0].get("variants") or []
+        if variants:
+            # Les variants sont triés : le premier est la meilleure qualité (1920p).
+            variant = variants[0]
+        duration_ms = media[0].get("durationMs")
+    download_url = (variant or {}).get("url") if variant else None
+    if not download_url:
         raise ErreurApp("API TikTok : aucune URL de download retournée.")
-    return donnees
+    author = data.get("author") or {}
+    return {
+        "download_url": download_url,
+        "title": data.get("text") or "",
+        "author": {"username": author.get("name") or author.get("handle") or ""},
+        "video_id": str(data.get("id") or ""),
+        "duration": (duration_ms / 1000.0 if duration_ms else None),
+    }
 
 
 async def _resoudre_source_directe(session: aiohttp.ClientSession, url: str) -> str:
