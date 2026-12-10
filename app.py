@@ -815,6 +815,45 @@ def _est_lien_video_direct(url: str) -> bool:
     return False
 
 
+# API gratuite de download TikTok (Cloudflare Workers, sans clé).
+# Elle récupère le mp4 depuis ses propres serveurs : TikTok ne bloque pas cette IP,
+# contrairement à l'IP datacenter partagée de Render Free. C'est le contournement
+# fiable du 429 TikWM + du blocage direct de la page TikTok depuis Render.
+_API_TIKTOK_DOWNLOAD = "https://tdownv4.sl-bjs.workers.dev/"
+
+
+async def _api_download_tiktok(session: aiohttp.ClientSession, url: str) -> dict:
+    """Appel l'API gratuite (sans clé) qui renvoie le mp4 direct + métadonnées.
+
+    Renvoie un dict avec au moins : download_url, title, author, video_id, duration.
+    TikTok ne bloque pas cette API (Cloudflare Workers), donc on contourne le
+    blocage de l'IP datacenter de Render.
+    """
+    async def _appel():
+        try:
+            async with session.get(
+                _API_TIKTOK_DOWNLOAD, params={"down": url}, headers=ENTETES_TIKWM
+            ) as resp:
+                if resp.status == 429:
+                    raise ErreurTikwm429("API TikTok inaccessible (429)")
+                if resp.status != 200:
+                    raise ErreurApp(f"API TikTok inaccessible ({resp.status})")
+                try:
+                    return await resp.json(content_type=None)
+                except (aiohttp.ContentTypeError, json.JSONDecodeError) as exc:
+                    raise ErreurApp("API TikTok a renvoyé une réponse invalide.") from exc
+        except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, aiohttp.ClientError) as exc:
+            raise ErreurApp(
+                "API TikTok inaccessible depuis le serveur. Vérifie la connectivité "
+                "ou réessaie plus tard."
+            ) from exc
+
+    donnees = await _avec_retry(_appel, tentatives=2, etape="API TikTok download")
+    if not isinstance(donnees, dict) or not donnees.get("download_url"):
+        raise ErreurApp("API TikTok : aucune URL de download retournée.")
+    return donnees
+
+
 async def _resoudre_source_directe(session: aiohttp.ClientSession, url: str) -> str:
     """Resolveur « sans TikWM » :
     - lien vidéo direct (mp4/mov/...) → renvoyé tel quel, téléchargé directement.
@@ -825,8 +864,15 @@ async def _resoudre_source_directe(session: aiohttp.ClientSession, url: str) -> 
     # 1) lien de vidéo direct : on le renvoie tel quel, pas de TikWM
     if _est_lien_video_direct(url):
         return url
-    # 2) lien TikTok : on scrape la page pour trouver l'URL vidéo, sans TikWM
+    # 2) lien TikTok : API Cloudflare gratuite en priorité (mp4 direct), puis scraping
     if _RE_PAGE_TIKTOK.search(url) or _est_url_tiktok(url):
+        try:
+            donnees = await _api_download_tiktok(session, url)
+            lien = donnees.get("download_url")
+            if lien:
+                return lien
+        except (ErreurApp, ErreurTikwm429) as exc:
+            logger.warning("API TikTok inaccessible — repli scraping page TikTok : %s", exc)
         return await _extraire_video_tiktok_page(session, url)
     # 3) autre lien : on tente le scraping générique, sinon on laisse passer
     if url.startswith("http"):
@@ -934,11 +980,22 @@ async def _telecharger_video_tiktok(session: aiohttp.ClientSession, url: str, de
 
 async def _extraire_texte_tiktok(session: aiohttp.ClientSession, url: str) -> str:
     """
-    Récupère la légende écrite par le créateur (aucune IA ici : pas de téléchargement,
-    pas de transcription — la légende suffit comme matière première pour le script).
+    Récupère la légende écrite par le créateur (aucune IA ici : pas de transcription —
+    la légende suffit comme matière première pour le script).
+    Priorité : API Cloudflare gratuite (pas de TikWM, pas de blocage IP), puis TikWM, puis scraping.
     """
     url = _valider_url(url, "Lien TikTok")
 
+    # 1) API Cloudflare gratuite : renvoie title + author, sans TikWM, sans blocage IP
+    try:
+        donnees = await _api_download_tiktok(session, url)
+        titre = str(donnees.get("title") or "").strip()
+        if titre:
+            return titre
+    except (ErreurApp, ErreurTikwm429) as exc:
+        logger.warning("API TikTok inaccessible — repli TikWM/scraping : %s", exc)
+
+    # 2) TikWM (peut 429)
     async def _appel():
         try:
             async with session.get(f"{TIKWM_API_BASE}/", params={"url": url, "hd": "1"}, headers=ENTETES_TIKWM) as resp:
@@ -968,12 +1025,10 @@ async def _extraire_texte_tiktok(session: aiohttp.ClientSession, url: str) -> st
             retries_429=2, backoff_429=10.0,
         )
     except (ErreurTikwm429, ErreurTikwm403) as exc:
-        # TikWM inaccessible (IP limitée / bloquée) : repli sur le scraping de la page TikTok.
         logger.warning("TikWM inaccessible (%s) — repli scraping page TikTok.", exc)
         return await _extraire_texte_page(session, url)
     titre = (donnees.get("title") or "").strip()
     if not titre:
-        # pas de légende via TikWM : repli scraping page
         return await _extraire_texte_page(session, url)
     return titre
 
@@ -4347,17 +4402,32 @@ async def _produire_rst(
         dossier_str = tempfile.mkdtemp(prefix="rst_visuel_", dir=str(DOSSIER_TRAVAIL))
         dossier = Path(dossier_str)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=75, connect=15)) as session:
+            donnees: dict = {}
+            legende = ""
+            auteur = ""
+            identifiant_depart = ""
+            # 1) API Cloudflare gratuite : mp4 + métadonnées, sans TikWM, sans blocage IP
             try:
-                donnees = await _donnees_tikwm(session, "/", {"url": lien, "hd": "1"})
-                legende = str(donnees.get("title") or "").strip()
-                auteur = str((donnees.get("author") or {}).get("unique_id") or "").strip().lstrip("@")
-                identifiant_depart = str(donnees.get("id") or donnees.get("video_id") or "").strip()
-            except (ErreurTikwm429, ErreurTikwm403):
-                # TikWM inaccessible (IP limitée) : repli scraping pour la légende.
-                logger.warning("TikWM inaccessible — repli scraping légende TikTok.")
-                donnees = {}
-                legende = (await _extraire_texte_tiktok(session, lien)).strip()
-                auteur, identifiant_depart = "", ""
+                api = await _api_download_tiktok(session, lien)
+                legende = str(api.get("title") or "").strip()
+                auteur_obj = api.get("author") or {}
+                auteur = str(auteur_obj.get("username") or auteur_obj.get("nickname") or "").strip().lstrip("@")
+                identifiant_depart = str(api.get("video_id") or "").strip()
+                donnees = {"duration": api.get("duration")}
+            except (ErreurApp, ErreurTikwm429) as exc:
+                logger.warning("API TikTok inaccessible — repli TikWM : %s", exc)
+                # 2) TikWM (peut 429)
+                try:
+                    donnees = await _donnees_tikwm(session, "/", {"url": lien, "hd": "1"})
+                    legende = str(donnees.get("title") or "").strip()
+                    auteur = str((donnees.get("author") or {}).get("unique_id") or "").strip().lstrip("@")
+                    identifiant_depart = str(donnees.get("id") or donnees.get("video_id") or "").strip()
+                except (ErreurTikwm429, ErreurTikwm403):
+                    # TikWM inaccessible : repli scraping pour la légende.
+                    logger.warning("TikWM inaccessible — repli scraping légende TikTok.")
+                    donnees = {}
+                    legende = (await _extraire_texte_tiktok(session, lien)).strip()
+                    auteur, identifiant_depart = "", ""
             if not legende:
                 raise ErreurApp("Cette vidéo TikTok n'a pas de légende exploitable comme point de départ.")
 
