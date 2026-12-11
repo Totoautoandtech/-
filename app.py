@@ -2727,6 +2727,73 @@ async def chercher_broll(mot_cle: str, duree_visee: float) -> list[str]:
     return candidats[:nb_clips]
 
 
+async def _candidats_pexels_rst(mot_cle: str, duree_visee: float) -> list[dict]:
+    """Repli RsT : quand la découverte TikTok échoue (TikWM 429 / IP limitée),
+    construit des candidates à partir de vidéos Pexels verticales (liens mp4 directs).
+
+    Le montage traite ces liens comme des sources directes — aucune donnée inventée.
+    Chaque candidate reprend la même structure que `_normaliser_candidat_rst`.
+    """
+    mot_cle = mot_cle.strip()
+    if not mot_cle:
+        raise ErreurApp("Le mot-clé de broll est requis pour le repli Pexels.")
+    if not CONFIG.pexels_api_key:
+        raise ErreurApp("PEXELS_API_KEY n'est pas configuré sur le serveur.")
+
+    url = "https://api.pexels.com/videos/search"
+    headers = {"Authorization": CONFIG.pexels_api_key}
+    params = {"query": mot_cle, "orientation": "portrait", "size": "large", "per_page": "40"}
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async def _appel():
+            try:
+                async with session.get(url, headers=headers, params=params) as resp:
+                    if resp.status != 200:
+                        texte = await resp.text()
+                        raise ErreurApp(f"Pexels a répondu {resp.status} : {texte[:200]}")
+                    return await resp.json()
+            except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, aiohttp.ClientError) as exc:
+                raise ErreurApp(
+                    "Pexels inaccessible depuis le serveur. Vérifie la connectivité "
+                    "ou réessaie plus tard."
+                ) from exc
+
+        donnees = await _avec_retry(_appel, etape=f"recherche Pexels « {mot_cle} »")
+
+    candidats: list[dict] = []
+    for video in donnees.get("videos", []):
+        if video.get("width", 0) >= video.get("height", 1):
+            continue
+        fichiers = sorted(
+            (f for f in video.get("video_files", []) if f.get("link")),
+            key=lambda f: f.get("width", 0) or 0, reverse=True,
+        )
+        if not fichiers:
+            continue
+        raisonnables = [f for f in fichiers if (f.get("width", 0) or 0) <= 1920]
+        link = (raisonnables or fichiers)[0]["link"]
+        try:
+            duree = round(float(video.get("duration") or 0), 1)
+        except (TypeError, ValueError):
+            duree = 0.0
+        if duree <= 0:
+            continue
+        identifiant = hashlib.sha256(link.encode("utf-8")).hexdigest()[:24]
+        candidats.append({
+            "url": link,
+            "video_id": identifiant,
+            "author": "pexels",
+            "author_name": "Pexels",
+            "title": "",
+            "duration": duree,
+            "origin": f"Pexels : recherche « {mot_cle} »",
+            "nom": mot_cle,
+        })
+    if not candidats:
+        raise ErreurApp(f"Aucune vidéo Pexels verticale exploitable pour « {mot_cle} ».")
+    return candidats
+
+
 # ======================================================================================
 # MODE "MONTAGE MULTI-VIDÉOS" : l'IA repère, dans les vidéos fournies, les bons passages
 # ======================================================================================
@@ -4787,18 +4854,45 @@ async def _produire_rst(
             found_videos=trouves, search_queries=requetes_reelles, noms=noms, sujet=sujet,
         )
         if not trouves:
-            # Recherche vide : on dit exactement ce qui a été tenté et ce que ça a donné.
-            if not requetes_reelles:
-                raise ErreurApp(
-                    "RsT n'a pu construire aucune recherche : la légende de cette vidéo ne "
-                    "contient ni nom ni mot-clé exploitable. Choisis une vidéo de départ dont "
-                    "la description mentionne un sujet précis."
+            # Repli Pexels : si la découverte TikTok a échoué (TikWM 429 / IP limitée),
+            # on construit des sources à partir de vidéos Pexels verticales. Le montage
+            # les traite comme des liens mp4 directs — la vidéo est livrable.
+            try:
+                mot_cle_repli = (
+                    str(script.get("mot_cle_broll") or "").strip()
+                    or str((sujet or {}).get("sujet") or "").strip()
                 )
-            detail = " ; ".join(echecs_recherche[:6]) if echecs_recherche else "aucun résultat"
-            raise ErreurApp(
-                f"RsT n'a trouvé aucune autre vidéo TikTok exploitable. "
-                f"{len(requetes_reelles)} recherche(s) tentée(s) — {detail}."
-            )
+                contexte.update(
+                    statut="searching", progress=42,
+                    detail=f"Repli Pexels : recherche de sources « {mot_cle_repli} »",
+                    found_videos=[], search_queries=requetes_reelles, noms=noms, sujet=sujet,
+                )
+                trouves = await _candidats_pexels_rst(
+                    mot_cle_repli,
+                    max(DUREE_MIN_VIDEO_SECONDES, float(seed_infos.get("duration") or 30)),
+                )
+                trouves = _repartir_par_nom(
+                    _classer_candidats_rst(trouves, sujet_telephone), noms
+                )[: CONFIG.rst_candidats_max]
+                contexte.update(
+                    statut="searching", progress=42,
+                    detail=f"{len(trouves)} vidéo(s) Pexels trouvée(s) — sélection des meilleures sources",
+                    found_videos=trouves, search_queries=requetes_reelles, noms=noms, sujet=sujet,
+                )
+            except ErreurApp as exc:
+                logger.warning("[RsT] repli Pexels impossible : %s", exc)
+                # Recherche vide : on dit exactement ce qui a été tenté et ce que ça a donné.
+                if not requetes_reelles:
+                    raise ErreurApp(
+                        "RsT n'a pu construire aucune recherche : la légende de cette vidéo ne "
+                        "contient ni nom ni mot-clé exploitable. Choisis une vidéo de départ dont "
+                        "la description mentionne un sujet précis."
+                    ) from exc
+                detail = " ; ".join(echecs_recherche[:6]) if echecs_recherche else "aucun résultat"
+                raise ErreurApp(
+                    f"RsT n'a trouvé aucune autre vidéo TikTok exploitable. "
+                    f"{len(requetes_reelles)} recherche(s) tentée(s) — {detail}."
+                ) from exc
 
 
         contexte.checkpoint_sauvegarder("recherche", {
