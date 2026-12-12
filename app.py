@@ -2564,7 +2564,7 @@ async def extraire_sujet_rst(
 
 async def extraire_noms_rst(
     legende: str, nombre: int = RST_NOMS_DEFAUT, mot_cle_broll: str = "",
-    fournisseur: str = "auto",
+    fournisseur: str = "auto", repli_hashtags: Optional[bool] = None,
 ) -> tuple[list[str], Optional[ResultatTexte]]:
     """Extrait de la légende les `nombre` noms les plus importants (TOP N).
 
@@ -2573,6 +2573,8 @@ async def extraire_noms_rst(
     mots-clés réellement présents dans la légende. Aucun nom n'est inventé : la liste
     peut être plus courte que demandée. Retourne (noms, résultat IA ou None).
     """
+    if repli_hashtags is None:
+        repli_hashtags = REPLI_HASHTAGS_RST
     limite = borner_nombre_noms_rst(nombre)
     noms: list[str] = []
     resultat: Optional[ResultatTexte] = None
@@ -2588,8 +2590,8 @@ async def extraire_noms_rst(
         logger.warning("[RsT] extraction des noms par l'IA indisponible : %s", exc)
         resultat = None
 
-    if len(noms) < limite:
-        # Repli honnête : hashtags, thème visuel puis mots fréquents de la vraie légende.
+    if len(noms) < limite and repli_hashtags:
+        # Repli (désactivé par défaut) : hashtags, thème visuel puis mots fréquents.
         complement = _extraire_mots_cles_rst(legende, mot_cle_broll, limite=limite * 2)
         noms = _deduplique_noms([*noms, *complement], limite)
     return noms, resultat
@@ -2844,6 +2846,94 @@ async def _analyser_sujet_visuel_captures(
         return sujet_visuel, None
     except Exception as exc:  # noqa: BLE001
         return sujet_visuel, str(exc)
+
+
+# Les hashtags (« jeune », « voitures »…) donnent des recherches hors-sujet : désactivé.
+REPLI_HASHTAGS_RST = False
+
+
+PROMPT_VEHICULES_VIDEO_RST = (
+    "Tu regardes ET écoutes une vidéo TikTok complète (image + son). Ton rôle : lister, "
+    "dans l'ORDRE D'APPARITION, TOUS les véhicules/objets concrets DIFFÉRENTS qui y sont "
+    "présentés (ex. une vidéo « top 5 voitures » contient 5 modèles distincts). "
+    "Sources d'information, par ordre de fiabilité : (1) le texte affiché à l'écran "
+    "(titres, noms, classement), (2) ce que dit la voix off, (3) ce que tu reconnais "
+    "visuellement (calandre, phares, logo, silhouette). "
+    "IGNORE complètement les hashtags et la légende : ils ne sont pas fournis et ne comptent pas. "
+    "Réponds UNIQUEMENT avec un JSON valide, sans balises markdown, avec exactement ces clés :\n"
+    '- "vehicules" : tableau (max {nombre}) d\'objets {{"nom": "marque + modèle concret, 2 à 40 '
+    'caractères, ex. « bmw m3 g80 »", "preuve": "texte_ecran" | "voix" | "visuel", '
+    '"moment_s": nombre}}. Jamais de catégorie (« voiture de sport », « jdm »). '
+    "Un nom par véhicule réellement différent, sans doublon ni variante du même véhicule.\n"
+    '- "action" : comment le véhicule principal est filmé (« roule », « stationne »…).\n'
+    '- "transcription" : la voix off mot pour mot, dans sa langue (chaîne vide s\'il n\'y en a pas).\n'
+    "N'invente jamais un véhicule qui n'est ni lu, ni entendu, ni visible. "
+    "Si tu hésites sur un modèle, mets la marque seule avec preuve « visuel ». "
+    "Réponds strictement avec ce JSON."
+)
+
+
+async def _analyser_video_rst_complete(
+    session: aiohttp.ClientSession, url_tiktok: str, dossier: Path, nombre: int,
+) -> tuple[dict, Optional[str]]:
+    """UN SEUL appel Gemini sur la vidéo de départ complète (image + audio).
+
+    Remplace la lecture de la légende (qui ne contient souvent que des hashtags) : les
+    noms de véhicules viennent de ce qui est affiché, dit et filmé. Un seul appel pour
+    ménager le quota gratuit. Retourne (sujet_visuel, erreur_ou_none) ; sujet_visuel a
+    les mêmes clés que _analyser_sujet_visuel_captures, plus « vehicules » (liste de noms
+    dans l'ordre) et « transcription ».
+    """
+    try:
+        source = dossier / "source_rst.mp4"
+        if not source.exists():
+            lien_direct = await _resoudre_source_directe(session, url_tiktok)
+            await _telecharger_fichier(session, lien_direct, source)
+        apercu = dossier / "rst_analyse_av.mp4"
+        commande = [
+            "ffmpeg", "-y", "-i", str(source), "-t", "120",
+            "-vf", "scale=480:-2:force_original_aspect_ratio=decrease,fps=8",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "34",
+            "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+            "-pix_fmt", "yuv420p", str(apercu),
+        ]
+        await executer_commande(
+            commande, etape="aperçu image + son pour l'analyse des noms",
+            timeout=CONFIG.delai_ffmpeg, sortie_attendue=apercu,
+        )
+        if apercu.stat().st_size > 12 * 1_048_576:
+            return {}, "aperçu trop lourd pour l'analyse (> 12 Mo)"
+        video_b64 = base64.b64encode(apercu.read_bytes()).decode("ascii")
+        brut = await _appel_gemini_brut(
+            [
+                {"inline_data": {"mime_type": "video/mp4", "data": video_b64}},
+                {"text": PROMPT_VEHICULES_VIDEO_RST.format(nombre=nombre)},
+            ],
+            temperature=0.0, json_mode=True,
+        )
+        donnees = _parser_json(brut)
+        if not isinstance(donnees, dict):
+            return {}, "réponse IA non exploitable"
+        vehicules = []
+        for item in donnees.get("vehicules") or []:
+            nom = item.get("nom") if isinstance(item, dict) else item
+            nom = _nettoyer_nom_rst(nom)
+            if nom:
+                vehicules.append(nom)
+        vehicules = _deduplique_noms_distincts(vehicules, limite=nombre)
+        if not vehicules:
+            return {}, "aucun véhicule lisible, audible ou reconnaissable dans la vidéo"
+        premier = vehicules[0]
+        action = str(donnees.get("action") or "").strip()[:40]
+        return {
+            "sujet": premier, "marque": "", "modele": premier, "action": action,
+            "requetes": [f"{premier} {action}".strip()[:40], premier][:3],
+            "vehicules": vehicules,
+            "transcription": str(donnees.get("transcription") or "").strip()[:4000],
+        }, None
+    except Exception as exc:  # noqa: BLE001
+        return {}, str(exc)
+
 
 
 async def _analyser_video(video_path: Path, segments: list[dict]) -> list[dict]:
@@ -4471,9 +4561,21 @@ async def _produire_rst(
             # et demande à Gemini d'identifier le véhicule/objet précis. Si la vidéo
             # montre une voiture, on obtient la marque + le modèle réels — pas de
             # concepts abstraits. Le sujet visuel alimente la recherche DIRECTE par sujet.
-            sujet_visuel_captures, erreur_captures = await _analyser_sujet_visuel_captures(
-                session, lien, dossier
+            # 1) Vidéo complète (image + son) : noms lus / dits / vus, pas les hashtags.
+            sujet_visuel_captures, erreur_captures = await _analyser_video_rst_complete(
+                session, lien, dossier, nombre_noms
             )
+            if not sujet_visuel_captures.get("sujet"):
+                logger.warning("[RsT] analyse vidéo+son indisponible (%s) — repli captures.", erreur_captures)
+                # 2) Repli : 4 captures (ancienne méthode, un seul véhicule).
+                sujet_visuel_captures, erreur_captures = await _analyser_sujet_visuel_captures(
+                    session, lien, dossier
+                )
+            noms_video = list(sujet_visuel_captures.get("vehicules") or [])
+            if not noms_video:
+                echecs_recherche.append(
+                    f"analyse de la vidéo de départ : {erreur_captures or 'aucun véhicule identifié'}"
+                )
             if sujet_visuel_captures.get("sujet"):
                 # Analyse visuelle réussie : elle fournit le sujet de la recherche directe.
                 sujet = sujet_visuel_captures
@@ -4482,10 +4584,14 @@ async def _produire_rst(
                 # nom concret DIFFÉRENT par recherche (chevrolet c7 / honda civic / bmw z4),
                 # jamais 3 variantes du même véhicule. La capture visuelle confirme/enrichit
                 # le premier nom seulement si elle n'est pas déjà représentée.
-                noms, resultat_noms = await extraire_noms_rst(
-                    legende, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
-                )
-                _noter_fournisseur_texte(contexte, resultat_noms)
+                if noms_video:
+                    # Les noms viennent de la vidéo elle-même : on ne passe pas par la légende.
+                    noms, resultat_noms = list(noms_video), None
+                else:
+                    noms, resultat_noms = await extraire_noms_rst(
+                        legende, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
+                    )
+                    _noter_fournisseur_texte(contexte, resultat_noms)
                 visuel_nom = (
                     sujet_visuel_captures.get("modele")
                     or sujet_visuel_captures.get("sujet")
@@ -4643,7 +4749,7 @@ async def _produire_rst(
                         nouvelles = await accumuler(
                             resultats.get("videos") or [], f"recherche « {requete_sujet} »", requete_sujet
                         )
-                    except ErreurTikwm403:
+                    except (ErreurTikwm403, ErreurTikwm429):
                         logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", requete_sujet)
                         tikwm_recherche_bloquee = True
                     except ErreurApp as exc:
@@ -4696,7 +4802,7 @@ async def _produire_rst(
                         nouvelles = await accumuler(
                             resultats.get("videos") or [], f"recherche « {nom} »", nom
                         )
-                    except ErreurTikwm403:
+                    except (ErreurTikwm403, ErreurTikwm429):
                         logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", nom)
                         tikwm_recherche_bloquee = True
                     except ErreurApp as exc:
@@ -4723,7 +4829,7 @@ async def _produire_rst(
 
             # 3) Filet de sécurité : si le TOP N n'a rien ramené, on réessaie avec les mots-clés
             # bruts de la légende. Sans cela, une légende sans nom propre condamnait le travail.
-            if not candidats:
+            if not candidats and REPLI_HASHTAGS_RST:
                 deja_tentees = {requete.casefold() for requete in requetes_reelles}
                 replis = [
                     mot for mot in _extraire_mots_cles_rst(
@@ -4747,7 +4853,7 @@ async def _produire_rst(
                             nouvelles = await accumuler(
                                 resultats.get("videos") or [], f"recherche élargie « {mot_cle} »"
                             )
-                        except ErreurTikwm403:
+                        except (ErreurTikwm403, ErreurTikwm429):
                             logger.warning("[RsT] TikWM /feed/search bloqué (403) : découverte publique pour « %s »", mot_cle)
                             tikwm_recherche_bloquee = True
                         except ErreurApp as exc:
