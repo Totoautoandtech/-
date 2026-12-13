@@ -5,7 +5,7 @@ on:
       lien:
         description: 'Lien TikTok'
         required: true
-        default: 'https://www.tiktok.com/@miku_.auto/video/7631524974112673046'
+        default: 'https://www.tiktok.com/@l.aberrance/video/7682115941039082785'
       objectif:
         description: 'Objectif'
         required: false
@@ -23,100 +23,67 @@ on:
         required: false
         default: 'fr-FR-DeniseNeural'
 
+env:
+  SITE: https://s8-s8rrw8.onrender.com
+
 jobs:
   test-rst:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
-      - name: Create RsT job
-        id: create
+      - name: Réveiller le site Render
         run: |
-          LIEN="${{ github.event.inputs.lien }}"
-          OBJECTIF="${{ github.event.inputs.objectif }}"
-          THEME="${{ github.event.inputs.theme }}"
-          DUREE="${{ github.event.inputs.duree }}"
-          VOICE="${{ github.event.inputs.voice }}"
+          for i in $(seq 1 20); do
+            CODE=$(curl -s -o /tmp/sante.json -w "%{http_code}" --connect-timeout 30 --max-time 60 "$SITE/api/sante" || true)
+            echo "[essai $i] HTTP $CODE"
+            if [ "$CODE" = "200" ]; then cat /tmp/sante.json; echo; exit 0; fi
+            sleep 15
+          done
+          echo "Le site ne répond pas après 5 minutes (déploiement en échec ou service arrêté)."
+          exit 1
 
-          echo "=== Création du job RsT ==="
-          echo "Lien: $LIEN"
-          echo "Objectif: $OBJECTIF"
-          echo "Thème: $THEME"
-          echo "Durée: $DUREE"
-          echo "Voix: $VOICE"
-          echo ""
+      - name: Diagnostic des sources de recherche
+        continue-on-error: true
+        run: |
+          curl -s --connect-timeout 30 --max-time 120 "$SITE/api/rst/sources" | python3 -m json.tool || true
 
-          # Premier appel avec timeout long (réveil du service Render Free)
+      - name: Créer le job RsT
+        id: create
+        env:
+          LIEN: ${{ github.event.inputs.lien }}
+          OBJECTIF: ${{ github.event.inputs.objectif }}
+          THEME: ${{ github.event.inputs.theme }}
+          DUREE: ${{ github.event.inputs.duree }}
+          VOICE: ${{ github.event.inputs.voice }}
+        run: |
+          BODY=$(python3 -c "import json,os; print(json.dumps({'lien':os.environ['LIEN'],'objectif':os.environ['OBJECTIF'],'theme':os.environ['THEME'],'duree_cible':int(os.environ['DUREE']),'voice':os.environ['VOICE']}))")
           RESPONSE=$(curl -s -c /tmp/cookies.txt --connect-timeout 60 --max-time 120 \
-            -X POST "https://s8-s8rrw8.onrender.com/api/jobs/rst" \
-            -H "Content-Type: application/json" \
-            -d "{\"lien\":\"$LIEN\",\"objectif\":\"$OBJECTIF\",\"theme\":\"$THEME\",\"duree_cible\":$DUREE,\"voice\":\"$VOICE\"}")
-
+            -X POST "$SITE/api/jobs/rst" -H "Content-Type: application/json" -d "$BODY")
           echo "Réponse création: $RESPONSE"
-
           JOB_ID=$(echo "$RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('job_id',''))" 2>/dev/null)
+          if [ -z "$JOB_ID" ]; then echo "Erreur : pas de job_id dans la réponse"; exit 1; fi
+          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
 
-          if [ -z "$JOB_ID" ]; then
-            echo "JOB_ID_EMPTY" >> $GITHUB_OUTPUT
-            echo "Erreur: pas de job_id dans la réponse"
-            exit 1
-          fi
-
-          echo "Job ID: $JOB_ID"
-          echo "job_id=$JOB_ID" >> $GITHUB_OUTPUT
-
-      - name: Poll job status
+      - name: Suivre le job
         if: steps.create.outputs.job_id
         run: |
           JOB_ID="${{ steps.create.outputs.job_id }}"
-          echo "=== Poll du job $JOB_ID ==="
-
-          for i in $(seq 1 80); do
+          for i in $(seq 1 90); do
             sleep 30
-            RESPONSE=$(curl -s -b /tmp/cookies.txt --connect-timeout 30 --max-time 60 \
-              "https://s8-s8rrw8.onrender.com/api/jobs/$JOB_ID")
-
-            STATUS=$(echo "$RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('status','?'))" 2>/dev/null)
-            PROGRESS=$(echo "$RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('progress',0))" 2>/dev/null)
-            DETAIL=$(echo "$RESPONSE" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('detail','')[:80])" 2>/dev/null)
-
-            echo "[t+$((i*30))s] $STATUS ($PROGRESS%) — $DETAIL"
-
-            if [ "$STATUS" = "completed" ] || [ "$STATUS" = "failed" ] || [ "$STATUS" = "cancelled" ]; then
-              echo "$RESPONSE" > /tmp/job_result.json
-              echo "FINAL_STATUS=$STATUS" >> $GITHUB_ENV
-              break
-            fi
+            RESPONSE=$(curl -s -b /tmp/cookies.txt --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID")
+            echo "$RESPONSE" > /tmp/job_last.json
+            LIGNE=$(python3 -c "import json; d=json.load(open('/tmp/job_last.json')); print(d.get('status','?'), str(d.get('progress',0))+'%', '-', str(d.get('detail',''))[:90])" 2>/dev/null || echo "réponse illisible")
+            echo "[t+$((i*30))s] $LIGNE"
+            case "$LIGNE" in completed*|failed*|cancelled*) break;; esac
           done
+          cp /tmp/job_last.json /tmp/job_result.json
 
-      - name: Show full result
-        if: steps.create.outputs.job_id
+      - name: Résultat complet (à copier-coller à Claude)
+        if: always() && steps.create.outputs.job_id
         run: |
-          echo "=== RÉSULTAT COMPLET ==="
-          echo ""
-
-          if [ -f /tmp/job_result.json ]; then
-            python3 -c "
-import json
-with open('/tmp/job_result.json') as f:
-    d = json.load(f)
-print('status:', d.get('status'))
-print('progress:', d.get('progress'))
-print('detail:', d.get('detail', ''))
-print()
-ed = d.get('error_detail', {})
-if ed:
-    print('=== ERREUR DÉTAILLÉE ===')
-    for k, v in ed.items():
-        print(f'{k}: {v}')
-else:
-    print('=== SANS ERREUR ===')
-if d.get('url'):
-    print()
-    print('=== VIDÉO ===')
-    print('url:', d['url'])
-if d.get('drive'):
-    print('drive:', d['drive'])
-"
-          else
-            echo "Pas de fichier de résultat"
-          fi
+          {
+            echo "## Résultat du test RsT"
+            echo '```json'
+            python3 -m json.tool /tmp/job_result.json 2>/dev/null || cat /tmp/job_result.json
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
