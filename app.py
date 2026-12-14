@@ -710,34 +710,59 @@ def _est_url_tiktok(url: str) -> bool:
     return hostname == "tiktok.com" or hostname.endswith(".tiktok.com")
 
 
+def _variantes_entetes_telechargement(url: str) -> list[dict[str, str]]:
+    """En-têtes « navigateur » pour télécharger un fichier vidéo.
+
+    Les CDN TikTok / proxies de téléchargement répondent 403 aux requêtes sans User-Agent
+    ni Referer. On essaie donc plusieurs variantes avant de déclarer l'échec.
+    """
+    base = {
+        "User-Agent": ENTETES_TIKWM["User-Agent"],
+        "Accept": "*/*",
+        "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+    }
+    return [
+        {**base, "Referer": "https://www.tiktok.com/"},
+        {**base, "Referer": "https://www.tikwm.com/"},
+        {**base},
+    ]
+
+
 async def _telecharger_fichier(session: aiohttp.ClientSession, url: str, destination: Path) -> None:
     url = _valider_url(url, "URL de téléchargement")
 
     async def _appel():
-        try:
-            async with session.get(url) as resp:
-                if resp.status != 200:
-                    raise ErreurApp(f"Téléchargement échoué ({resp.status})")
+        statut_403 = False
+        for entetes in _variantes_entetes_telechargement(url):
+            try:
+                async with session.get(url, headers=entetes) as resp:
+                    if resp.status == 403:
+                        statut_403 = True
+                        continue  # variante suivante (autre Referer)
+                    if resp.status != 200:
+                        raise ErreurApp(f"Téléchargement échoué ({resp.status})")
 
-                taille_annoncee = resp.headers.get("Content-Length")
-                if taille_annoncee:
-                    try:
-                        if int(taille_annoncee) > TAILLE_MAX_TELECHARGEMENT:
-                            raise ErreurApp("Le fichier distant est trop volumineux (100 Mo maximum).")
-                    except ValueError:
-                        logger.warning("Content-Length invalide reçu pour %s.", url)
+                    taille_annoncee = resp.headers.get("Content-Length")
+                    if taille_annoncee:
+                        try:
+                            if int(taille_annoncee) > TAILLE_MAX_TELECHARGEMENT:
+                                raise ErreurApp("Le fichier distant est trop volumineux (100 Mo maximum).")
+                        except ValueError:
+                            logger.warning("Content-Length invalide reçu pour %s.", url)
 
-                total = 0
-                async with aiofiles.open(destination, "wb") as f:
-                    async for bloc in resp.content.iter_chunked(256 * 1024):
-                        total += len(bloc)
-                        if total > TAILLE_MAX_TELECHARGEMENT:
-                            raise ErreurApp("Le fichier distant dépasse 100 Mo.")
-                        await f.write(bloc)
-        except Exception:
-            # Ne jamais laisser un fichier partiel être réutilisé après un retry.
-            destination.unlink(missing_ok=True)
-            raise
+                    total = 0
+                    async with aiofiles.open(destination, "wb") as f:
+                        async for bloc in resp.content.iter_chunked(256 * 1024):
+                            total += len(bloc)
+                            if total > TAILLE_MAX_TELECHARGEMENT:
+                                raise ErreurApp("Le fichier distant dépasse 100 Mo.")
+                            await f.write(bloc)
+                    return
+            except Exception:
+                # Ne jamais laisser un fichier partiel être réutilisé après un retry.
+                destination.unlink(missing_ok=True)
+                raise
+        raise ErreurApp("Téléchargement échoué (403)" if statut_403 else "Téléchargement échoué")
 
     try:
         await asyncio.wait_for(
@@ -2887,8 +2912,17 @@ async def _analyser_video_rst_complete(
     try:
         source = dossier / "source_rst.mp4"
         if not source.exists():
-            lien_direct = await _resoudre_source_directe(session, url_tiktok)
-            await _telecharger_fichier(session, lien_direct, source)
+            dernieres_erreurs: list[str] = []
+            for resolveur_essai in (_resoudre_source_directe, _resoudre_video_tiktok):
+                try:
+                    lien_direct = await resolveur_essai(session, url_tiktok)
+                    await _telecharger_fichier(session, lien_direct, source)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    dernieres_erreurs.append(str(exc)[:160])
+                    logger.warning("[RsT] source de départ non téléchargeable (%s)", exc)
+            if not source.exists():
+                return {}, " | ".join(dernieres_erreurs) or "vidéo de départ non téléchargeable"
         apercu = dossier / "rst_analyse_av.mp4"
         commande = [
             "ffmpeg", "-y", "-i", str(source), "-t", "120",
@@ -4622,6 +4656,21 @@ async def _produire_rst(
                 )
                 _noter_fournisseur_texte(contexte, resultat_noms)
                 noms = _deduplique_noms_distincts(noms, limite=nombre_noms)
+                if not noms:
+                    # Ni la vidéo ni la légende ne donnent de nom : on les déduit du script
+                    # (rédigé à partir du titre). Moins fiable qu'une lecture de la vidéo, mais
+                    # bien meilleur qu'une recherche « voiture statique ».
+                    texte_script = f"{script.get('hook', '')} {script.get('corps', '')}".strip()
+                    if texte_script:
+                        noms_script, resultat_noms_script = await extraire_noms_rst(
+                            texte_script, nombre_noms, script.get("mot_cle_broll", ""), requete.fournisseur
+                        )
+                        _noter_fournisseur_texte(contexte, resultat_noms_script)
+                        noms = _deduplique_noms_distincts(noms_script, limite=nombre_noms)
+                        if noms:
+                            echecs_recherche.append(
+                                "noms déduits du script (vidéo de départ non lue) : " + ", ".join(noms)
+                            )
                 contexte.update(
                     statut="analysing", progress=20,
                     detail=(
