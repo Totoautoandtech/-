@@ -7002,6 +7002,72 @@ async def etat_fournisseurs_texte() -> dict[str, Any]:
     }
 
 
+def _hote_interne(url: str) -> bool:
+    """Vrai pour localhost ou une adresse IP privée : le diagnostic ne les contacte jamais."""
+    import ipaddress
+    hote = (urlparse(url).hostname or "").lower().rstrip(".")
+    if not hote or hote == "localhost" or hote.endswith(".local") or hote.endswith(".internal"):
+        return True
+    try:
+        adresse = ipaddress.ip_address(hote)
+    except ValueError:
+        return False
+    return adresse.is_private or adresse.is_loopback or adresse.is_link_local or adresse.is_reserved
+
+
+@app.get("/api/rst/diagnostic-video")
+async def diagnostic_video_rst(lien: str) -> dict[str, Any]:
+    """Diagnostique, depuis ce serveur, le téléchargement de la vidéo de départ d'un lien TikTok.
+
+    Pour chaque résolveur (API de téléchargement, TikWM) : le lien direct est-il obtenu, sur
+    quel domaine, et quel code HTTP renvoie-t-il avec chaque variante d'en-têtes (requête
+    Range de 1 Ko seulement, rien n'est enregistré). Donne aussi l'IP de sortie du serveur.
+    Aucune clé ni donnée privée n'est renvoyée.
+    """
+    try:
+        lien = normaliser_lien_tiktok(lien)
+    except ErreurMontage as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    rapport: dict[str, Any] = {"lien": lien, "ip_serveur": "", "resolveurs": []}
+    delai = aiohttp.ClientTimeout(total=90, connect=15)
+    async with aiohttp.ClientSession(timeout=delai) as session:
+        try:
+            async with session.get("https://api.ipify.org") as resp:
+                rapport["ip_serveur"] = (await resp.text())[:45]
+        except Exception as exc:  # noqa: BLE001 — le diagnostic rapporte, il ne plante jamais
+            rapport["ip_serveur"] = f"inconnue ({str(exc)[:60]})"
+
+        for nom, resolveur in (
+            ("api_download", _resoudre_source_directe),
+            ("tikwm", _resoudre_video_tiktok),
+        ):
+            entree: dict[str, Any] = {"resolveur": nom, "ok": False, "hote": "", "essais": [], "erreur": ""}
+            rapport["resolveurs"].append(entree)
+            try:
+                direct = await asyncio.wait_for(resolveur(session, lien), timeout=60)
+                direct = _valider_url(direct, "Lien direct")
+            except Exception as exc:  # noqa: BLE001
+                entree["erreur"] = str(exc)[:240]
+                continue
+            entree["ok"] = True
+            entree["hote"] = urlparse(direct).hostname or ""
+            if _hote_interne(direct):
+                entree["erreur"] = "lien direct vers une adresse interne : non testé"
+                continue
+            for entetes in _variantes_entetes_telechargement(direct):
+                essai: dict[str, Any] = {"referer": entetes.get("Referer", "aucun")}
+                try:
+                    async with session.get(direct, headers={**entetes, "Range": "bytes=0-1023"}) as resp:
+                        essai["statut"] = resp.status
+                        essai["type"] = resp.headers.get("Content-Type", "")[:40]
+                        essai["taille"] = resp.headers.get("Content-Length", "")
+                except Exception as exc:  # noqa: BLE001
+                    essai["erreur"] = str(exc)[:120]
+                entree["essais"].append(essai)
+    return rapport
+
+
 @app.get("/api/rst/sources")
 async def diagnostic_sources_rst(auteur: str = "", requete: str = "") -> dict[str, Any]:
     """Vérifie en direct, depuis ce serveur, chaque source publique de découverte RsT.
