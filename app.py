@@ -902,6 +902,26 @@ async def _api_download_tiktok(session: aiohttp.ClientSession, url: str) -> dict
     }
 
 
+# Horodatage (time.monotonic) avant lequel l'API de téléchargement est ignorée, après un refus.
+_API_DOWNLOAD_BLOQUEE_JUSQUA = 0.0
+
+
+async def _lien_telechargeable(session: aiohttp.ClientSession, url: str) -> bool:
+    """Vrai si le lien vidéo répond 200/206 à une requête de 1 Ko avec l'une des variantes d'en-têtes."""
+    try:
+        url = _valider_url(url, "Lien direct")
+    except ErreurApp:
+        return False
+    for entetes in _variantes_entetes_telechargement(url):
+        try:
+            async with session.get(url, headers={**entetes, "Range": "bytes=0-1023"}) as resp:
+                if resp.status in (200, 206):
+                    return True
+        except Exception:  # noqa: BLE001 — un test de lien ne doit jamais planter le job
+            continue
+    return False
+
+
 async def _resoudre_source_directe(session: aiohttp.ClientSession, url: str) -> str:
     """Resolveur « sans TikWM » :
     - lien vidéo direct (mp4/mov/...) → renvoyé tel quel, téléchargé directement.
@@ -912,15 +932,28 @@ async def _resoudre_source_directe(session: aiohttp.ClientSession, url: str) -> 
     # 1) lien de vidéo direct : on le renvoie tel quel, pas de TikWM
     if _est_lien_video_direct(url):
         return url
-    # 2) lien TikTok : API Cloudflare gratuite en priorité (mp4 direct), puis scraping
+    # 2) lien TikTok : API de téléchargement, puis TikWM, puis scraping. Chaque lien est
+    # TESTÉ (requête Range de 1 Ko) avant d'être renvoyé : les liens CDN de l'API répondent
+    # 403 depuis Render alors que ceux de TikWM passent (diagnostic réel du 19/12/2026).
     if _RE_PAGE_TIKTOK.search(url) or _est_url_tiktok(url):
+        global _API_DOWNLOAD_BLOQUEE_JUSQUA
+        if time.monotonic() >= _API_DOWNLOAD_BLOQUEE_JUSQUA:
+            try:
+                donnees = await _api_download_tiktok(session, url)
+                lien = donnees.get("download_url")
+                if lien:
+                    if await _lien_telechargeable(session, lien):
+                        return lien
+                    logger.warning("Lien de l'API de téléchargement refusé (403) — repli TikWM.")
+                    _API_DOWNLOAD_BLOQUEE_JUSQUA = time.monotonic() + 600  # inutile de réessayer 10 min
+            except (ErreurApp, ErreurTikwm429) as exc:
+                logger.warning("API TikTok inaccessible — repli TikWM : %s", exc)
         try:
-            donnees = await _api_download_tiktok(session, url)
-            lien = donnees.get("download_url")
-            if lien:
+            lien = await _resoudre_video_tiktok(session, url)
+            if lien and await _lien_telechargeable(session, lien):
                 return lien
-        except (ErreurApp, ErreurTikwm429) as exc:
-            logger.warning("API TikTok inaccessible — repli scraping page TikTok : %s", exc)
+        except (ErreurApp, ErreurTikwm403, ErreurTikwm429) as exc:
+            logger.warning("TikWM ne fournit pas de lien utilisable — repli scraping page : %s", exc)
         return await _extraire_video_tiktok_page(session, url)
     # 3) autre lien : on tente le scraping générique, sinon on laisse passer
     if url.startswith("http"):
@@ -4788,6 +4821,7 @@ async def _produire_rst(
                     sujet=sujet,
                 )
                 nouvelles = 0
+                brutes_tikwm: Optional[int] = None
                 if not tikwm_recherche_bloquee:
                     try:
                         await asyncio.sleep(1.0)  # cadence respectueuse de l'API publique TikWM
@@ -4795,6 +4829,7 @@ async def _produire_rst(
                             session, "/feed/search",
                             {"keywords": requete_sujet, "count": str(min(CONFIG.rst_candidats_max, 20))},
                         )
+                        brutes_tikwm = len(resultats.get("videos") or [])
                         nouvelles = await accumuler(
                             resultats.get("videos") or [], f"recherche « {requete_sujet} »", requete_sujet
                         )
@@ -4821,7 +4856,10 @@ async def _produire_rst(
                     )
 
                 if nouvelles == 0 and not any(e.startswith(f"« {requete_sujet} »") for e in echecs_recherche):
-                    echecs_recherche.append(f"« {requete_sujet} » : aucun résultat")
+                    echecs_recherche.append(
+                        f"« {requete_sujet} » : aucun résultat"
+                        + (f" (TikWM a renvoyé {brutes_tikwm} vidéo(s))" if brutes_tikwm is not None else "")
+                    )
                 publier(f"{len(candidats)} vidéo(s) réellement trouvée(s)", progression)
                 # Si le sujet exact a ramené des vidéos, les replis plus larges ne sont pas nécessaires.
                 if nouvelles > 0 and index_requete == 0:
