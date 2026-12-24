@@ -4232,3 +4232,58 @@ def test_arreter_ffmpeg_en_cours_tue_les_processus_enregistres():
 
     code = asyncio.run(_lancer())
     assert code is not None and code != 0, "le processus doit être tué"
+
+
+def test_reprise_job_conserve_identifiant_proprietaire_et_checkpoints(
+    nettoyer_etat, monkeypatch
+):
+    """Un job repris après redémarrage garde son identifiant, son propriétaire et ses checkpoints."""
+    identifiant = "job-reprise-test"
+    owner = "session-abc-123"
+    checkpoint = {
+        "etapes": {"analyse": {"vehicules": ["Peugeot"]}, "recherche": {"etat": "fait"}},
+        "reprise_etape": "recherche",
+    }
+    app.JOBS[identifiant] = {
+        "job_id": identifiant, "type": "rst", "owner": owner,
+        "status": "running", "progress": 40, "detail": "en cours",
+        "created_at": 1.0, "updated_at": 1.0,
+        "created_at_unix": 1.0, "updated_at_unix": 1.0,
+        "payload": {"lien": "https://www.tiktok.com/@x/video/1"},
+        "checkpoint": checkpoint, "drive": {"status": "pending"},
+    }
+    app.JOB_INDEX["empreinte-test"] = identifiant
+    app._sauvegarder_jobs()
+
+    # Simulation d'un redémarrage du conteneur : toute la mémoire vive est perdue.
+    app.JOBS.clear()
+    app.JOB_INDEX.clear()
+    app.JOB_TASKS.clear()
+    app._charger_jobs()
+
+    job = app.JOBS[identifiant]
+    assert job["job_id"] == identifiant, "l'identifiant doit être conservé"
+    assert job["owner"] == owner, "le propriétaire doit être conservé"
+    assert job["checkpoint"] == checkpoint, "les checkpoints doivent être conservés"
+
+    relancé = {}
+    async def _exec_spy(job_id, fabrique, session_id):
+        relancé["job_id"] = job_id
+        relancé["session_id"] = session_id
+        return None
+
+    monkeypatch.setattr(app, "_executer_job", _exec_spy)
+
+    async def _relancer():
+        app._relancer_jobs_interrompus()
+        await asyncio.sleep(0)
+
+    asyncio.run(_relancer())
+
+    assert relancé.get("job_id") == identifiant, "la reprise doit garder le même identifiant"
+    assert relancé.get("session_id") == owner, "la reprise doit garder le même propriétaire"
+    assert app.JOBS[identifiant]["checkpoint"] == checkpoint, "les checkpoints survivent à la reprise"
+    assert app.JOBS[identifiant]["job_id"] == identifiant
+    assert app.JOBS[identifiant]["owner"] == owner
+
+    app._fichier_jobs().unlink(missing_ok=True)
