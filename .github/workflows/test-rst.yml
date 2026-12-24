@@ -70,20 +70,48 @@ jobs:
           JOB_ID="${{ steps.create.outputs.job_id }}"
           # /tmp/job_last.json stocke le dernier état reçu ; sur 404 « Travail
           # introuvable », on échoue immédiatement et on affiche ce dernier état.
-          for i in $(seq 1 90); do
+          # Arrêts en échec : (1) 35 min écoulées ; (2) progression inchangée
+          # pendant 10 min. Le script se coupe avant la limite GitHub de 45 min.
+          DEBUT=$(date +%s)
+          LIMITE=2100
+          PROGRESS_PRECEDENT=""
+          DERNIER_CHANGEMENT=$(date +%s)
+          etat_arrete() {
+            echo "--- dernier état connu reçu : ---"
+            cat /tmp/job_last.json 2>/dev/null || echo "(aucun état reçu)"
+            echo
+          }
+          while :; do
+            NOUVEAU=$(( $(date +%s) - DEBUT ))
+            if [ "$NOUVEAU" -ge "$LIMITE" ]; then
+              echo "=== LIMITE DE TEST DÉPASSÉE (35 min) — arrêt en échec ==="
+              etat_arrete
+              echo "Erreur : le test a dépassé 35 min sans terminer. Dernier état affiché ci-dessus."
+              exit 1
+            fi
+            SINCE=$(( $(date +%s) - DERNIER_CHANGEMENT ))
+            if [ "$SINCE" -ge 600 ] && [ -n "$PROGRESS_PRECEDENT" ]; then
+              echo "=== PROGRESSION ARRÊTÉE (10 min sans changement) — arrêt en échec ==="
+              etat_arrete
+              echo "Erreur : la progression n'a pas changé pendant 10 min. Dernier état affiché ci-dessus."
+              exit 1
+            fi
             sleep 30
             HTTP_CODE=$(curl -s -b /tmp/cookies.txt -o /tmp/job_last.json -w "%{http_code}" \
               --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID" || true)
             if [ "$HTTP_CODE" = "404" ]; then
               echo "=== TRAVAIL INTROUVABLE (HTTP 404) — arrêt immédiat ==="
-              echo "--- dernier état connu reçu : ---"
-              cat /tmp/job_last.json 2>/dev/null || echo "(aucun état reçu)"
-              echo
+              etat_arrete
               echo "Erreur : le travail est introuvable ou expiré. Dernier état affiché ci-dessus."
               exit 1
             fi
             LIGNE=$(python3 -c "import json; d=json.load(open('/tmp/job_last.json')); print(d.get('status','?'), str(d.get('progress',0))+'%', '-', str(d.get('detail',''))[:90])" 2>/dev/null || echo "réponse illisible")
-            echo "[t+$((i*30))s] HTTP $HTTP_CODE $LIGNE"
+            PROGRESS=$(python3 -c "import json; d=json.load(open('/tmp/job_last.json')); print(str(d.get('progress',0)))" 2>/dev/null || echo "")
+            if [ "$PROGRESS" != "$PROGRESS_PRECEDENT" ]; then
+              PROGRESS_PRECEDENT="$PROGRESS"
+              DERNIER_CHANGEMENT=$(date +%s)
+            fi
+            echo "[t+${NOUVEAU}s] HTTP $HTTP_CODE $LIGNE"
             case "$LIGNE" in completed*|failed*|cancelled*) break;; esac
           done
           cp /tmp/job_last.json /tmp/job_result.json
