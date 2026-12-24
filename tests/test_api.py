@@ -1011,9 +1011,14 @@ def test_gemini_alloue_un_timeout_positif_a_chaque_couple(gemini_simule, monkeyp
     with pytest.raises(app.ErreurApp):
         asyncio.run(app._appel_gemini_brut([{"text": "bonjour"}], temperature=0.5))
 
-    # Chaque requête garde au plus 65 % du budget (130 s) : la rotation, qui visite
+    # Chaque requête garde au plus 65 % du budget (plafonné à BUDGET_APPEL_GEMINI_MAX,
+    # donc 120 × 0,65 = 78 s, et non 200 × 0,65 = 130 s) : la rotation, qui visite
     # tout de suite le couple suivant, conserve toujours 35 % pour la suite.
-    assert gemini_simule.timeouts_requete == pytest.approx([130.0] * 6)
+    budget_plafonnee = max(
+        app.BUDGET_COUPLE_MIN,
+        min(app.CONFIG.delai_gemini, app.BUDGET_APPEL_GEMINI_MAX) * (1 - app.PART_BUDGET_REPLI),
+    )
+    assert gemini_simule.timeouts_requete == pytest.approx([budget_plafonnee] * 6)
     assert all(timeout is not None and timeout > 0 for timeout in gemini_simule.timeouts_requete)
     assert len(gemini_simule.details_appels) == 6
     assert gemini_simule.timeouts_session[-1].total is None

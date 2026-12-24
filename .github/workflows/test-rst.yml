@@ -68,12 +68,22 @@ jobs:
         if: steps.create.outputs.job_id
         run: |
           JOB_ID="${{ steps.create.outputs.job_id }}"
+          # /tmp/job_last.json stocke le dernier état reçu ; sur 404 « Travail
+          # introuvable », on échoue immédiatement et on affiche ce dernier état.
           for i in $(seq 1 90); do
             sleep 30
-            RESPONSE=$(curl -s -b /tmp/cookies.txt --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID")
-            echo "$RESPONSE" > /tmp/job_last.json
+            HTTP_CODE=$(curl -s -b /tmp/cookies.txt -o /tmp/job_last.json -w "%{http_code}" \
+              --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID" || true)
+            if [ "$HTTP_CODE" = "404" ]; then
+              echo "=== TRAVAIL INTROUVABLE (HTTP 404) — arrêt immédiat ==="
+              echo "--- dernier état connu reçu : ---"
+              cat /tmp/job_last.json 2>/dev/null || echo "(aucun état reçu)"
+              echo
+              echo "Erreur : le travail est introuvable ou expiré. Dernier état affiché ci-dessus."
+              exit 1
+            fi
             LIGNE=$(python3 -c "import json; d=json.load(open('/tmp/job_last.json')); print(d.get('status','?'), str(d.get('progress',0))+'%', '-', str(d.get('detail',''))[:90])" 2>/dev/null || echo "réponse illisible")
-            echo "[t+$((i*30))s] $LIGNE"
+            echo "[t+$((i*30))s] HTTP $HTTP_CODE $LIGNE"
             case "$LIGNE" in completed*|failed*|cancelled*) break;; esac
           done
           cp /tmp/job_last.json /tmp/job_result.json

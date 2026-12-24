@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, AsyncIterator
 from urllib.parse import quote, quote_plus, unquote, urlencode, urlparse, urljoin
 
 import aiofiles
@@ -1202,6 +1202,13 @@ GEMINI_TENTATIVES_PAR_MODELE = 2
 # fenêtre de surcharge). 8 tentatives couvrent la rotation complète sans martelage.
 GEMINI_TENTATIVES_TOTAL_MAX = 8
 BUDGET_GEMINI_TEXTE = 30.0  # budget max d'une appel texte Gemini avant bascule
+# Plafond absolu de durée pour un appel Gemini (retries compris) : une relance en
+# boucle ne peut pas bloquer le job ni consommer le budget global du travail.
+BUDGET_APPEL_GEMINI_MAX = 120.0
+# Durée maximale de toute l'étape d'analyse de la vidéo de départ (un seul appel
+# vidéo+son) et du contrôle qualité final (un appel par lot de plans).
+BUDGET_ANALYSE_VIDEO_MAX = 90.0
+BUDGET_QC_GEMINI_MAX = 90.0
 # Backoff exponentiel entre deux tentatives d'un même couple (1 s, 2 s, 4 s, 8 s…),
 # auquel s'ajoute un jitter de ±GEMINI_JITTER_MAX pour éviter que plusieurs travaux ne
 # retentent en rafale au même instant. Un Retry-After renvoyé par Google prime et n'est
@@ -1508,7 +1515,10 @@ async def _appel_gemini_brut(
     modeles = _modeles_gemini()
     couples = [(cle, modele) for cle in random.sample(cles, len(cles)) for modele in modeles]
     nb_couples = len(couples)
-    budget_total = max(15.0, float(CONFIG.delai_gemini if budget is None else budget))
+    budget_total = min(
+        max(15.0, float(CONFIG.delai_gemini if budget is None else budget)),
+        BUDGET_APPEL_GEMINI_MAX,
+    )
     # Une requête isolée ne consomme jamais plus de 65 % du budget total : la rotation
     # garde toujours de quoi visiter les autres couples clé/modèle.
     duree_appel = max(
@@ -1672,6 +1682,11 @@ async def _appel_gemini_brut(
                     raison_couple = _raison_erreur_gemini(exc, cles)
                     raisons_couples[choisi] = raison_couple
                     statut = int(getattr(exc, "statut", 0) or 0)
+                    code = (
+                        f"HTTP {statut}" if statut
+                        else ("timeout" if isinstance(exc, (asyncio.TimeoutError, aiohttp.ServerTimeoutError))
+                              else "réseau/inconnu")
+                    )
                     if statut:
                         statuts_vus.add(statut)
                         statuts_par_cle.setdefault(cle_numero, set()).add(statut)
@@ -1686,7 +1701,7 @@ async def _appel_gemini_brut(
                             _empreinte_cle(cle),
                             tentative_couple,
                             GEMINI_TENTATIVES_PAR_MODELE,
-                            statut or "transport/délai",
+                            code,
                             raison_couple,
                         )
                         inepuisable = True
@@ -1707,7 +1722,7 @@ async def _appel_gemini_brut(
                             _empreinte_cle(cle),
                             tentative_couple,
                             GEMINI_TENTATIVES_PAR_MODELE,
-                            statut or "transport/délai",
+                            code,
                             raison_couple,
                         )
                         continue
@@ -1735,7 +1750,7 @@ async def _appel_gemini_brut(
                         _empreinte_cle(cle),
                         tentative_couple,
                         GEMINI_TENTATIVES_PAR_MODELE,
-                        statut or "transport/délai",
+                        code,
                         raison_couple,
                         pause,
                         origine_pause,
@@ -2822,9 +2837,9 @@ async def _creer_apercu_video(video_path: Path) -> Path:
     apercu = video_path.with_name(f"{video_path.stem}_analyse.mp4")
     commande = [
         "ffmpeg", "-y", "-i", str(video_path), "-t", str(DUREE_MAX_APERCU_IA),
-        "-vf", "scale=640:-2:force_original_aspect_ratio=decrease,fps=12",
-        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
-        "-maxrate", "500k", "-bufsize", "1000k", "-pix_fmt", "yuv420p", str(apercu),
+        "-vf", "scale=480:-2:force_original_aspect_ratio=decrease,fps=8",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "34",
+        "-maxrate", "400k", "-bufsize", "800k", "-pix_fmt", "yuv420p", str(apercu),
     ]
     await executer_commande(
         commande, etape="préparation de l’aperçu historique",
@@ -2846,10 +2861,22 @@ async def _analyser_sujet_visuel_captures(
     """
     sujet_visuel: dict[str, Any] = {}
     try:
-        # Téléchargement de la vidéo TikTok
+        # Téléchargement de la vidéo TikTok : API de téléchargement puis TikWM.
+        # Les liens CDN de l'API répondent 403 depuis Render alors que ceux de
+        # TikWM passent : sans ce repli, l'analyse visuelle tombe « impossible ».
         source = dossier / "source_rst.mp4"
-        lien_direct = await _resoudre_source_directe(session, url_tiktok)
-        await _telecharger_fichier(session, lien_direct, source)
+        if not source.exists():
+            dernieres_erreurs: list[str] = []
+            for resolveur_essai in (_resoudre_source_directe, _resoudre_video_tiktok):
+                try:
+                    lien_direct = await resolveur_essai(session, url_tiktok)
+                    await _telecharger_fichier(session, lien_direct, source)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    dernieres_erreurs.append(str(exc)[:160])
+                    logger.warning("[RsT] source de départ non téléchargeable (%s)", exc)
+            if not source.exists():
+                return {}, " | ".join(dernieres_erreurs) or "vidéo de départ non téléchargeable"
 
         # Extraction de 4 captures réparties sur la vidéo (0s, 25%, 50%, 75%)
         captures: list[Path] = []
@@ -2958,25 +2985,25 @@ async def _analyser_video_rst_complete(
                 return {}, " | ".join(dernieres_erreurs) or "vidéo de départ non téléchargeable"
         apercu = dossier / "rst_analyse_av.mp4"
         commande = [
-            "ffmpeg", "-y", "-i", str(source), "-t", "120",
-            "-vf", "scale=480:-2:force_original_aspect_ratio=decrease,fps=8",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "34",
-            "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+            "ffmpeg", "-y", "-i", str(source), "-t", "90",
+            "-vf", "scale=420:-2:force_original_aspect_ratio=decrease,fps=6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36",
+            "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "24k",
             "-pix_fmt", "yuv420p", str(apercu),
         ]
         await executer_commande(
             commande, etape="aperçu image + son pour l'analyse des noms",
             timeout=CONFIG.delai_ffmpeg, sortie_attendue=apercu,
         )
-        if apercu.stat().st_size > 12 * 1_048_576:
-            return {}, "aperçu trop lourd pour l'analyse (> 12 Mo)"
+        if apercu.stat().st_size > 8 * 1_048_576:
+            return {}, "aperçu trop lourd pour l'analyse (> 8 Mo)"
         video_b64 = base64.b64encode(apercu.read_bytes()).decode("ascii")
         brut = await _appel_gemini_brut(
             [
                 {"inline_data": {"mime_type": "video/mp4", "data": video_b64}},
                 {"text": PROMPT_VEHICULES_VIDEO_RST.format(nombre=nombre)},
             ],
-            temperature=0.0, json_mode=True,
+            temperature=0.0, json_mode=True, budget=BUDGET_ANALYSE_VIDEO_MAX,
         )
         donnees = _parser_json(brut)
         if not isinstance(donnees, dict):
@@ -3009,7 +3036,7 @@ async def _analyser_video(video_path: Path, segments: list[dict]) -> list[dict]:
     try:
         apercu = await _creer_apercu_video(video_path)
         taille_mo = apercu.stat().st_size / 1_048_576
-        if taille_mo > 12:
+        if taille_mo > 8:
             logger.warning("Preview de %s trop lourde (%.1f Mo), analyse ignorée.", video_path.name, taille_mo)
             return []
 
@@ -3022,7 +3049,7 @@ async def _analyser_video(video_path: Path, segments: list[dict]) -> list[dict]:
                 {"text": prompt},
             ],
             temperature=0.2,
-            json_mode=True,
+            json_mode=True, budget=BUDGET_ANALYSE_VIDEO_MAX,
         )
         resultat = _parser_json(brut)
         return resultat if isinstance(resultat, list) else []
@@ -4681,7 +4708,14 @@ async def _produire_rst(
             else:
                 avec_reperage = False
                 # Repli : extraction texte seule (légende sans images).
-                contexte.update(statut="analysing", progress=19, detail="Analyse visuelle impossible — repli sur la légende")
+                cause_captures = erreur_captures or "cause inconnue"
+                logger.warning(
+                    "[RsT] analyse visuelle impossible — repli légende. Cause : %s", cause_captures,
+                )
+                contexte.update(
+                    statut="analysing", progress=19,
+                    detail=f"Analyse visuelle impossible ({cause_captures}) — repli sur la légende",
+                )
 
                 # TOP N : 3 ou 5 noms tirés de la vraie légende, chacun cherché séparément.
                 noms, resultat_noms = await extraire_noms_rst(
@@ -5111,9 +5145,9 @@ async def _produire_rst(
         # à un redémarrage Render (disque local éphèmere).
         if SUPABASE_URL and resultat.get("path"):
             try:
-                await _supabase_televerser(
+                await _supabase_televerser_chemin(
                     f"videos/{Path(resultat['path']).name}",
-                    Path(resultat["path"]).read_bytes(),
+                    Path(resultat["path"]),
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Échec sync mp4 vers Supabase : %s", exc)
@@ -6144,6 +6178,19 @@ DUREE_VIE_JOB = 6 * 60 * 60
 _RANGE_ETAPES = ("analyse", "recherche", "selection", "montage", "livraison")
 
 
+def _memoire_utilisee_mo() -> float:
+    """Mémoire résidente maximale du processus (Linux : ru_maxrss en Mo).
+
+    Aucune dépendance externe : `resource` fait partie de la stdlib. En cas d'erreur
+    (plateforme non Linux, permission), on retourne 0.0 sans jamais bloquer le job.
+    """
+    try:
+        import resource
+        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 class ContexteJob:
     def __init__(self, job_id: str, job: dict[str, Any], delai: Optional[float] = None) -> None:
         self.job_id = job_id
@@ -6162,6 +6209,7 @@ class ContexteJob:
         self.job.update(valeurs)
         self.derniere_etape = detail or self.derniere_etape
         logger.info("[%s] %s %s%% — %s", self.job_id, statut, self.job.get("progress", 0), detail)
+        logger.info("[%s] mémoire : %.1f Mo", self.job_id, _memoire_utilisee_mo())
 
     def annule(self) -> bool:
         return bool(self.job.get("cancel_requested"))
@@ -6244,6 +6292,51 @@ async def _supabase_televerser(nom: str, donnees: bytes) -> bool:
             async with session.put(
                 _supabase_url_objet(nom), data=donnees, entetes=entetes,
                 timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                if resp.status not in (200, 201):
+                    logger.warning("Supabase PUT %s → HTTP %s", nom, resp.status)
+                    return False
+                return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Échec téléversement Supabase %s : %s", nom, exc)
+        return False
+
+
+async def _supabase_televerser_chemin(nom: str, chemin: Path, taille: Optional[int] = None) -> bool:
+    """Téléverse un fichier vers Supabase en streaming (pas de read_bytes en RAM).
+
+    Le mp4 final peut dépasser 20 Mo : le charger entièrement en RAM sur un Render
+    gratuit (512 Mo) est risqué. On envoie par blocs via un générateur async, sans
+    jamais matérieller le fichier en une fois.
+    """
+    if not SUPABASE_URL or not SUPABASE_KEY or not SUPABASE_BUCKET:
+        return False
+    cle = SUPABASE_SERVICE_KEY or SUPABASE_KEY
+    entetes = {
+        "Authorization": f"Bearer {cle}", "apikey": cle,
+        "Content-Type": "application/octet-stream",
+    }
+    if taille is None:
+        try:
+            taille = chemin.stat().st_size
+        except OSError:
+            taille = None
+    if taille:
+        entetes["Content-Length"] = str(taille)
+
+    async def _blocs() -> AsyncIterator[bytes]:
+        with open(chemin, "rb") as f:
+            while True:
+                bloc = f.read(256 * 1024)
+                if not bloc:
+                    break
+                yield bloc
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.put(
+                _supabase_url_objet(nom), data=_blocs(), entetes=entetes,
+                timeout=aiohttp.ClientTimeout(total=180),
             ) as resp:
                 if resp.status not in (200, 201):
                     logger.warning("Supabase PUT %s → HTTP %s", nom, resp.status)
@@ -6364,6 +6457,10 @@ def _charger_jobs() -> None:
 @app.on_event("startup")
 async def _demarrage_app() -> None:
     """Restaure les jobs persistés au démarrage après un spin-down Render."""
+    logger.info(
+        "Démarrage du serveur — redémarrage détecté, mémoire initiale : %.1f Mo",
+        _memoire_utilisee_mo(),
+    )
     if SUPABASE_URL:
         # Render : le disque local est éphèmere. Le checkpoint durable est sur
         # Supabase — on le charge en priorité (il a survécu au redémarrage).
@@ -6800,6 +6897,10 @@ async def _executer_job(job_id: str, fabrique, session_id: str) -> None:
                 pass
         JOB_TASKS.pop(job_id, None)
         _sauvegarder_jobs()
+        # Le statut final (terminé / échoué / annulé) doit aussi atteindre Supabase :
+        # un redémarrage immédiat après la fin du job ne doit pas perdre l'état.
+        if SUPABASE_URL:
+            _sauvegarder_jobs_externe()
 
 
 

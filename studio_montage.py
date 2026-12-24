@@ -347,6 +347,9 @@ TOURS_MAX_CONTROLE_QUALITE = 3
 # comptabilisée dans la limite globale du travail de 30 min — jamais une double
 # échéance. rapporteur.timeout le borne encore par le temps réellement restant du job.
 DELAI_CONTROLE_QUALITE_PLAN = 150.0
+# Plafond absolu de durée d'un appel Gemini de contrôle qualité (retries compris) :
+# une relance en boucle ne peut pas bloquer le montage ni consommer le budget global.
+BUDGET_QC_GEMINI_MAX = 90.0
 # Pause d'éclipsage avant la SECONDE PASSE du contrôle qualité final quand la première
 # a échoué par indisponibilité Gemini (503/429 après retries) : une fenêtre de quota
 # minute ou une surcharge a ainsi le temps de se résorber. La seconde passe n'a lieu
@@ -1473,9 +1476,12 @@ async def _verifier_lot_conformite(
         for _extrait, b64, _v, _c in lot
     ]
     parts.append({"text": prompt})
-    budget_appel = float(rapporteur.timeout(
-        min(float(config.delai_gemini), DELAI_CONTROLE_QUALITE_PLAN)
-    ))
+    budget_appel = min(
+        float(rapporteur.timeout(
+            min(float(config.delai_gemini), DELAI_CONTROLE_QUALITE_PLAN)
+        )),
+        BUDGET_QC_GEMINI_MAX,
+    )
     verdicts = [verdict for _e, _b, verdict, _c in lot]
     try:
         brut = await asyncio.wait_for(
