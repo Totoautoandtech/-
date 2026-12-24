@@ -178,6 +178,33 @@ def normaliser_liens_tiktok(liens: list[str]) -> tuple[list[str], list[dict[str,
     return valides, erreurs, doublons
 
 
+# Processus ffmpeg/ffprobe encore en cours, pour qu'un budget global (ex. durée
+# maximale de toute l'étape d'analyse) puisse les arrêter d'un coup à l'expiration.
+_PROCESSUS_FFMPEG_EN_COURS: set[Any] = set()
+
+
+def _inscrire_processus(proc: Any) -> None:
+    _PROCESSUS_FFMPEG_EN_COURS.add(proc)
+
+
+def _desinscrire_processus(proc: Any) -> None:
+    _PROCESSUS_FFMPEG_EN_COURS.discard(proc)
+
+
+def arreter_ffmpeg_en_cours() -> int:
+    """Tue d'un coup tous les ffmpeg/ffprobe encore en cours. Retourne le nombre arrêté."""
+    arretes = 0
+    for proc in list(_PROCESSUS_FFMPEG_EN_COURS):
+        try:
+            if proc.returncode is None:
+                proc.kill()
+                arretes += 1
+        except ProcessLookupError:
+            pass
+    _PROCESSUS_FFMPEG_EN_COURS.clear()
+    return arretes
+
+
 async def executer_commande(
     commande: list[str], *, etape: str, timeout: float, sortie_attendue: Optional[Path] = None
 ) -> tuple[bytes, bytes]:
@@ -191,8 +218,16 @@ async def executer_commande(
             f"Outil système absent pendant « {etape} » : {commande[0]}. "
             "Utilise le Dockerfile fourni (FFmpeg et FFprobe y sont installés)."
         ) from exc
+    _inscrire_processus(proc)
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        if proc.returncode != 0:
+            if sortie_attendue:
+                sortie_attendue.unlink(missing_ok=True)
+            detail = stderr.decode("utf-8", errors="ignore").strip().splitlines()
+            fin = " | ".join(detail[-3:])[-500:] if detail else "aucun détail FFmpeg"
+            raise ErreurMontage(f"Échec pendant « {etape} » : {fin}")
+        return stdout, stderr
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         proc.kill()
         await proc.communicate()
@@ -201,13 +236,8 @@ async def executer_commande(
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise ErreurMontage(f"Délai dépassé pendant « {etape} » ({int(timeout)} s maximum).") from exc
-    if proc.returncode != 0:
-        if sortie_attendue:
-            sortie_attendue.unlink(missing_ok=True)
-        detail = stderr.decode("utf-8", errors="ignore").strip().splitlines()
-        fin = " | ".join(detail[-3:])[-500:] if detail else "aucun détail FFmpeg"
-        raise ErreurMontage(f"Échec pendant « {etape} » : {fin}")
-    return stdout, stderr
+    finally:
+        _desinscrire_processus(proc)
 
 
 async def sonder_video(source: str | Path, timeout: float = 25.0) -> dict[str, Any]:

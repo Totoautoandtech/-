@@ -4193,3 +4193,42 @@ def test_interface_presente_onglet_ia_video():
     assert "ia-idee" in index and "btn-ia" in index and "ia-voixoff" in index
     assert "launchJob('ia-video'" in js
     assert "'ia-video': 'IA vidéo'" in js
+
+
+def test_budget_analyse_complete_arrete_les_ffmpeg_en_cours(tmp_path, monkeypatch):
+    """Une durée maximale pour TOUTE l'étape d'analyse : à l'expiration, les ffmpeg sont arrêtés."""
+    appels = []
+
+    async def _exec_bloquee(*_args, **_kwargs):
+        await asyncio.sleep(2.5)  # dépasse le budget global réduit
+        return b"", b""
+
+    def _arreter_spy():
+        appels.append(1)
+        return 0
+
+    monkeypatch.setattr(app, "executer_commande", _exec_bloquee)
+    monkeypatch.setattr(app, "arreter_ffmpeg_en_cours", _arreter_spy)
+    monkeypatch.setattr(app, "BUDGET_ANALYSE_COMPLETE_MAX", 0.1)
+    (tmp_path / "source_rst.mp4").write_bytes(b"x")
+
+    async def _lancer():
+        return await app._analyser_video_rst_complete(None, "https://exemple.test", tmp_path, 3)
+
+    sujet, erreur = asyncio.run(_lancer())
+    assert appels, "le budget global doit arrêter les ffmpeg à l'expiration"
+    assert erreur, "l'analyse ne peut pas réussir sans aperçu"
+
+
+def test_arreter_ffmpeg_en_cours_tue_les_processus_enregistres():
+    """arreter_ffmpeg_en_cours() tue réellement les processus ffmpeg encore en cours."""
+    async def _lancer():
+        proc = await asyncio.create_subprocess_exec("sleep", "30")
+        studio_montage._inscrire_processus(proc)
+        arretes = studio_montage.arreter_ffmpeg_en_cours()
+        assert arretes == 1
+        await proc.wait()
+        return proc.returncode
+
+    code = asyncio.run(_lancer())
+    assert code is not None and code != 0, "le processus doit être tué"

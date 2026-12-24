@@ -71,6 +71,7 @@ from studio_montage import (
     TOURS_MAX_CONTROLE_QUALITE,
     TravailAnnule,
     analyser_video,
+    arreter_ffmpeg_en_cours,
     construire_montage_professionnel,
     creer_apercu,
     diagnostiquer_montage,
@@ -1209,6 +1210,10 @@ BUDGET_APPEL_GEMINI_MAX = 120.0
 # vidéo+son) et du contrôle qualité final (un appel par lot de plans).
 BUDGET_ANALYSE_VIDEO_MAX = 90.0
 BUDGET_QC_GEMINI_MAX = 90.0
+# Durée maximale de TOUTE l'étape d'analyse (téléchargement de la source, aperçu
+# ffmpeg, appel vidéo Gemini, nettoyage). Dès l'expiration, tous les processus
+# ffmpeg/ffprobe encore en cours sont arrêtés d'un coup (voir arreter_ffmpeg_en_cours).
+BUDGET_ANALYSE_COMPLETE_MAX = 240.0
 # Backoff exponentiel entre deux tentatives d'un même couple (1 s, 2 s, 4 s, 8 s…),
 # auquel s'ajoute un jitter de ±GEMINI_JITTER_MAX pour éviter que plusieurs travaux ne
 # retentent en rafale au même instant. Un Retry-After renvoyé par Google prime et n'est
@@ -2970,61 +2975,82 @@ async def _analyser_video_rst_complete(
     dans l'ordre) et « transcription ».
     """
     try:
-        source = dossier / "source_rst.mp4"
-        if not source.exists():
-            dernieres_erreurs: list[str] = []
-            for resolveur_essai in (_resoudre_source_directe, _resoudre_video_tiktok):
-                try:
-                    lien_direct = await resolveur_essai(session, url_tiktok)
-                    await _telecharger_fichier(session, lien_direct, source)
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    dernieres_erreurs.append(str(exc)[:160])
-                    logger.warning("[RsT] source de départ non téléchargeable (%s)", exc)
+        debut_analyse = time.monotonic()
+
+        async def _surveiller_budget_analyse() -> None:
+            """À l'expiration du budget global, arrête d'un coup tous les ffmpeg en cours."""
+            while time.monotonic() - debut_analyse < BUDGET_ANALYSE_COMPLETE_MAX:
+                await asyncio.sleep(2.0)
+            arretes = arreter_ffmpeg_en_cours()
+            if arretes:
+                logger.warning(
+                    "[RsT] budget global d'analyse dépassé (%.0fs) : %d processus ffmpeg arrêtés.",
+                    BUDGET_ANALYSE_COMPLETE_MAX, arretes,
+                )
+
+        tache_budget = asyncio.create_task(_surveiller_budget_analyse())
+        try:
+            source = dossier / "source_rst.mp4"
             if not source.exists():
-                return {}, " | ".join(dernieres_erreurs) or "vidéo de départ non téléchargeable"
-        apercu = dossier / "rst_analyse_av.mp4"
-        commande = [
-            "ffmpeg", "-y", "-i", str(source), "-t", "90",
-            "-vf", "scale=420:-2:force_original_aspect_ratio=decrease,fps=6",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36",
-            "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "24k",
-            "-pix_fmt", "yuv420p", str(apercu),
-        ]
-        await executer_commande(
-            commande, etape="aperçu image + son pour l'analyse des noms",
-            timeout=CONFIG.delai_ffmpeg, sortie_attendue=apercu,
-        )
-        if apercu.stat().st_size > 8 * 1_048_576:
-            return {}, "aperçu trop lourd pour l'analyse (> 8 Mo)"
-        video_b64 = base64.b64encode(apercu.read_bytes()).decode("ascii")
-        brut = await _appel_gemini_brut(
-            [
-                {"inline_data": {"mime_type": "video/mp4", "data": video_b64}},
-                {"text": PROMPT_VEHICULES_VIDEO_RST.format(nombre=nombre)},
-            ],
-            temperature=0.0, json_mode=True, budget=BUDGET_ANALYSE_VIDEO_MAX,
-        )
-        donnees = _parser_json(brut)
-        if not isinstance(donnees, dict):
-            return {}, "réponse IA non exploitable"
-        vehicules = []
-        for item in donnees.get("vehicules") or []:
-            nom = item.get("nom") if isinstance(item, dict) else item
-            nom = _nettoyer_nom_rst(nom)
-            if nom:
-                vehicules.append(nom)
-        vehicules = _deduplique_noms_distincts(vehicules, limite=nombre)
-        if not vehicules:
-            return {}, "aucun véhicule lisible, audible ou reconnaissable dans la vidéo"
-        premier = vehicules[0]
-        action = str(donnees.get("action") or "").strip()[:40]
-        return {
-            "sujet": premier, "marque": "", "modele": premier, "action": action,
-            "requetes": [f"{premier} {action}".strip()[:40], premier][:3],
-            "vehicules": vehicules,
-            "transcription": str(donnees.get("transcription") or "").strip()[:4000],
-        }, None
+                dernieres_erreurs: list[str] = []
+                for resolveur_essai in (_resoudre_source_directe, _resoudre_video_tiktok):
+                    try:
+                        lien_direct = await resolveur_essai(session, url_tiktok)
+                        await _telecharger_fichier(session, lien_direct, source)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        dernieres_erreurs.append(str(exc)[:160])
+                        logger.warning("[RsT] source de départ non téléchargeable (%s)", exc)
+                if not source.exists():
+                    return {}, " | ".join(dernieres_erreurs) or "vidéo de départ non téléchargeable"
+            apercu = dossier / "rst_analyse_av.mp4"
+            commande = [
+                "ffmpeg", "-y", "-i", str(source), "-t", "90",
+                "-vf", "scale=420:-2:force_original_aspect_ratio=decrease,fps=6",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36",
+                "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "24k",
+                "-pix_fmt", "yuv420p", str(apercu),
+            ]
+            await executer_commande(
+                commande, etape="aperçu image + son pour l'analyse des noms",
+                timeout=CONFIG.delai_ffmpeg, sortie_attendue=apercu,
+            )
+            if apercu.stat().st_size > 8 * 1_048_576:
+                return {}, "aperçu trop lourd pour l'analyse (> 8 Mo)"
+            video_b64 = base64.b64encode(apercu.read_bytes()).decode("ascii")
+            brut = await _appel_gemini_brut(
+                [
+                    {"inline_data": {"mime_type": "video/mp4", "data": video_b64}},
+                    {"text": PROMPT_VEHICULES_VIDEO_RST.format(nombre=nombre)},
+                ],
+                temperature=0.0, json_mode=True, budget=BUDGET_ANALYSE_VIDEO_MAX,
+            )
+            donnees = _parser_json(brut)
+            if not isinstance(donnees, dict):
+                return {}, "réponse IA non exploitable"
+            vehicules = []
+            for item in donnees.get("vehicules") or []:
+                nom = item.get("nom") if isinstance(item, dict) else item
+                nom = _nettoyer_nom_rst(nom)
+                if nom:
+                    vehicules.append(nom)
+            vehicules = _deduplique_noms_distincts(vehicules, limite=nombre)
+            if not vehicules:
+                return {}, "aucun véhicule lisible, audible ou reconnaissable dans la vidéo"
+            premier = vehicules[0]
+            action = str(donnees.get("action") or "").strip()[:40]
+            return {
+                "sujet": premier, "marque": "", "modele": premier, "action": action,
+                "requetes": [f"{premier} {action}".strip()[:40], premier][:3],
+                "vehicules": vehicules,
+                "transcription": str(donnees.get("transcription") or "").strip()[:4000],
+            }, None
+        finally:
+            tache_budget.cancel()
+            try:
+                await tache_budget
+            except asyncio.CancelledError:
+                pass
     except Exception as exc:  # noqa: BLE001
         return {}, str(exc)
 
