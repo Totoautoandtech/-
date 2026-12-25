@@ -22,6 +22,17 @@ on:
         description: 'Voix'
         required: false
         default: 'fr-FR-DeniseNeural'
+  push:
+    branches: [main]
+
+# Un seul run à la fois : un second lancement s'enfile au lieu d'empiler des tests.
+concurrency:
+  group: rst-test
+  cancel-in-progress: false
+
+# permissions requises pour commiter le rapport sur la branche « rapports-rst ».
+permissions:
+  contents: write
 
 env:
   SITE: https://s8-s8rrw8.onrender.com
@@ -29,7 +40,7 @@ env:
 jobs:
   test-rst:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - name: Réveiller le site Render
         run: |
@@ -42,19 +53,41 @@ jobs:
           echo "Le site ne répond pas après 5 minutes (déploiement en échec ou service arrêté)."
           exit 1
 
-      - name: Diagnostic des sources de recherche
-        continue-on-error: true
+      - name: Attendre que Render serve le commit testé (15 min max)
         run: |
-          curl -s --connect-timeout 30 --max-time 120 "$SITE/api/rst/sources" | python3 -m json.tool || true
+          SHA_TESTE="${{ github.sha }}"
+          echo "Commit testé : $SHA_TESTE"
+          DEBUT=$(date +%s)
+          LIMITE=900
+          while :; do
+            NOUVEAU=$(( $(date +%s) - DEBUT ))
+            if [ "$NOUVEAU" -ge "$LIMITE" ]; then
+              echo "=== RENDER N'A PAS DÉPLOYÉ LE COMMIT APRÈS 15 MIN ==="
+              echo "Commit attendu : $SHA_TESTE"
+              curl -s --connect-timeout 30 --max-time 60 "$SITE/api/sante" > /tmp/sante.json || true
+              echo "--- /api/sante courant : ---"; cat /tmp/sante.json 2>/dev/null; echo
+              echo "Erreur : le commit testé n'est pas encore déployé sur Render après 15 min."
+              exit 1
+            fi
+            curl -s --connect-timeout 30 --max-time 60 "$SITE/api/sante" > /tmp/sante.json || true
+            DEPLOYE=$(python3 -c "import json; d=json.load(open('/tmp/sante.json')); print(d.get('deployed_commit',''))" 2>/dev/null || echo "")
+            echo "[t+${NOUVEAU}s] commit déployé : '${DEPLOYE}'"
+            # Égalité exacte, ou le déployé commence par les 7 premiers du commit testé.
+            if [ "$DEPLOYE" = "$SHA_TESTE" ] || [ "${DEPLOYE:0:7}" = "${SHA_TESTE:0:7}" ]; then
+              echo "Commit déployé confirmé : $DEPLOYE"
+              exit 0
+            fi
+            sleep 30
+          done
 
       - name: Créer le job RsT
         id: create
         env:
-          LIEN: ${{ github.event.inputs.lien }}
-          OBJECTIF: ${{ github.event.inputs.objectif }}
-          THEME: ${{ github.event.inputs.theme }}
-          DUREE: ${{ github.event.inputs.duree }}
-          VOICE: ${{ github.event.inputs.voice }}
+          LIEN: ${{ github.event.inputs.lien || 'https://www.tiktok.com/@l.aberrance/video/7682115941039082785' }}
+          OBJECTIF: ${{ github.event.inputs.objectif || 'top' }}
+          THEME: ${{ github.event.inputs.theme || 'voiture' }}
+          DUREE: ${{ github.event.inputs.duree || '90' }}
+          VOICE: ${{ github.event.inputs.voice || 'fr-FR-DeniseNeural' }}
         run: |
           BODY=$(python3 -c "import json,os; print(json.dumps({'lien':os.environ['LIEN'],'objectif':os.environ['OBJECTIF'],'theme':os.environ['THEME'],'duree_cible':int(os.environ['DUREE']),'voice':os.environ['VOICE']}))")
           RESPONSE=$(curl -s -c /tmp/cookies.txt --connect-timeout 60 --max-time 120 \
@@ -68,6 +101,8 @@ jobs:
         if: steps.create.outputs.job_id
         run: |
           JOB_ID="${{ steps.create.outputs.job_id }}"
+          # Préserve le dernier état même si le step échoue (rapport en fin de run).
+          trap 'cp /tmp/job_last.json /tmp/job_result.json 2>/dev/null || true' EXIT
           # /tmp/job_last.json stocke le dernier état reçu ; sur 404 « Travail
           # introuvable », on échoue immédiatement et on affiche ce dernier état.
           # Arrêts en échec : (1) 35 min écoulées ; (2) progression inchangée
@@ -116,7 +151,41 @@ jobs:
           done
           cp /tmp/job_last.json /tmp/job_result.json
 
-      - name: Résultat complet (à copier-coller à Claude)
+      - name: Rapport (toujours)
+        if: always()
+        run: |
+          JOB_ID="${{ steps.create.outputs.job_id }}"
+          SHA_TESTE="${{ github.sha }}"
+          RUN_ID="${{ github.run_id }}"
+          echo "Génération du rapport (run $RUN_ID)…"
+          if [ -n "$JOB_ID" ]; then
+            curl -s --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID" > /tmp/job_final.json 2>/dev/null || true
+          fi
+          curl -s --connect-timeout 30 --max-time 60 "$SITE/api/sante" > /tmp/sante.json 2>/dev/null || true
+
+          REPO="${{ github.repository }}"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git clone "https://x-access-token:${{ github.token }}@github.com/${REPO}.git" /tmp/repo 2>&1 | tail -1
+          cd /tmp/repo
+          git fetch -q origin rapports-rst 2>/dev/null || true
+          if git show-ref --verify --quiet refs/remotes/origin/rapports-rst; then
+            git checkout -q rapports-rst
+          else
+            git checkout -q -b rapports-rst origin/main 2>/dev/null || git checkout -q -b rapports-rst
+          fi
+          mkdir -p rapports
+          python3 scripts/rapport_rst.py "$SHA_TESTE" "$JOB_ID" /tmp/job_final.json /tmp/sante.json /tmp/job_result.json "$RUN_ID" > "rapports/rapport-$RUN_ID.json" 2>/tmp/rapport.err || { echo "Échec génération rapport :"; cat /tmp/rapport.err; exit 1; }
+          echo "--- rapport ---"; cat "rapports/rapport-$RUN_ID.json"
+          git add "rapports/rapport-$RUN_ID.json"
+          if git diff --cached --quiet; then
+            echo "Aucune modification à commiter."
+          else
+            git commit -m "rapport rst run $RUN_ID (sha $SHA_TESTE)" | tail -1
+            git push -u origin rapports-rst 2>&1 | tail -2
+          fi
+
+      - name: Résultat complet (à copier-coller)
         if: always() && steps.create.outputs.job_id
         run: |
           {

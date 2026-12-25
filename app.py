@@ -1692,6 +1692,7 @@ async def _appel_gemini_brut(
                         else ("timeout" if isinstance(exc, (asyncio.TimeoutError, aiohttp.ServerTimeoutError))
                               else "réseau/inconnu")
                     )
+                    _notifier_erreur_gemini_code(code)
                     if statut:
                         statuts_vus.add(statut)
                         statuts_par_cle.setdefault(cle_numero, set()).add(statut)
@@ -6199,6 +6200,22 @@ JOB_INDEX: dict[str, str] = {}
 JOB_SEMAPHORE = asyncio.Semaphore(1)
 DUREE_VIE_JOB = 6 * 60 * 60
 
+# Heure de démarrage du processus serveur (capturée à l'import, donc au démarrage
+# Render). Exposée via /api/sante pour le rapport de test (sans aucune clé).
+_DEMARRAGE_SERVEUR_UNIX: float = time.time()
+
+# Décompte des erreurs Gemini par code (HTTP xxx / timeout / réseau-inconnu), pour le
+# rapport de test. Compté à chaque échec observé, sans aucune clé ni détail sensible.
+ERREURS_GEMINI_PAR_CODE: dict[str, int] = {}
+
+
+def _notifier_erreur_gemini_code(code: str) -> None:
+    ERREURS_GEMINI_PAR_CODE[code] = ERREURS_GEMINI_PAR_CODE.get(code, 0) + 1
+
+
+def _ERREURS_GEMINI_PAR_CODE() -> dict[str, int]:
+    return dict(ERREURS_GEMINI_PAR_CODE)
+
 # Ordre des étapes du pipeline RsT pour la reprise : un checkpoint « accompli »
 # sur une étape implique que toutes les étapes précédentes sont aussi accomplies.
 _RANGE_ETAPES = ("analyse", "recherche", "selection", "montage", "livraison")
@@ -7056,6 +7073,13 @@ async def sante() -> dict[str, Any]:
             ),
             "cause": ETAT_ROTATION_GEMINI.get("cause", ""),
         },
+        # Rapport de test : commit déployé (RENDER_GIT_COMMIT fourni par Render)
+        # et heure de démarrage du serveur. Aucune clé, aucun secret.
+        "deployed_commit": os.environ.get("RENDER_GIT_COMMIT", ""),
+        "server_started_at": (
+            datetime.fromtimestamp(_DEMARRAGE_SERVEUR_UNIX, tz=timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
     }
 
 
@@ -7917,10 +7941,26 @@ async def etat_job(job_id: str, request: Request) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{32}", job_id):
         raise HTTPException(404, "Identifiant de travail invalide.")
     job = _job_autorise(job_id, request)
+    cp = job.get("checkpoint") if isinstance(job.get("checkpoint"), dict) else {}
+    # Champs du rapport de test exposés par l'API de suivi, et ce qui manque encore
+    # pour le remplir entièrement (sans aucune clé).
+    erreurs_gemini = job.get("erreurs_gemini_par_code") or _ERREURS_GEMINI_PAR_CODE()
+    manquant = []
+    if not job.get("memoire_mo"):
+        manquant.append("memoire_mo_du_job")
+    if not erreurs_gemini:
+        manquant.append("erreurs_gemini_par_code")
     return {
         key: value for key, value in job.items()
         if key not in {"created_at", "updated_at", "owner", "fingerprint",
                        "cancel_requested", "payload", "checkpoint"}
+    } | {
+        "memoire_mo": round(_memoire_utilisee_mo(), 1),
+        "reprise": bool(cp.get("reprise_etape")) or job.get("status") == "resuming",
+        "reprise_etape": cp.get("reprise_etape", ""),
+        "erreurs_gemini_par_code": erreurs_gemini,
+        "deployed_commit": os.environ.get("RENDER_GIT_COMMIT", ""),
+        "rapport_manquant": manquant,
     }
 
 
