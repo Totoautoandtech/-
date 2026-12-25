@@ -1,0 +1,17 @@
+{
+  "run_id": 51854751016,
+  "sha_testé": "11cfeb3da4317bbb05f1f849d831406809e92f63",
+  "deployed_commit": "11cfeb3da4317bbb05f1f849d831406809e92f63",
+  "serveur_demarrage": "2026-12-25T22:25:35Z",
+  "timestamp_fin": "2026-12-25T22:25:50Z",
+  "job_id": "1badcff1267b4559b89a7f8492c89e21",
+  "dernier_etat": "",
+  "pourcentage": 0,
+  "erreur": "Travail introuvable ou expiré. Relance un diagnostic.",
+  "memoire_mo": null,
+  "reprise": false,
+  "reprise_etape": "",
+  "erreurs_gemini_par_code": {},
+  "rapport_manquant": [],
+  "video_finale_produite": false
+}
