@@ -7007,6 +7007,15 @@ def _demarrer_job(
     }
     JOB_INDEX[empreinte] = job_id
     _sauvegarder_jobs()
+    # Le job est persistant sur Supabase DÈS sa création : si Render redémarre
+    # (spin-down) avant la première étape accomplie, _charger_jobs_externe le
+    # retrouve et _relancer_jobs_interrompus le reprend (même identifiant,
+    # propriétaire et checkpoint) au lieu de le perdre dans la mémoire vive.
+    if SUPABASE_URL:
+        try:
+            asyncio.get_running_loop().create_task(_sauvegarder_jobs_externe())
+        except RuntimeError:
+            pass
     JOB_TASKS[job_id] = asyncio.create_task(_executer_job(job_id, fabrique, session_id))
     return job_id, False
 
