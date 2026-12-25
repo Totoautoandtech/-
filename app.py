@@ -6958,7 +6958,7 @@ def _empreinte_job(type_job: str, donnees: dict[str, Any], session_id: str) -> s
 
 
 
-def _demarrer_job(
+async def _demarrer_job(
     type_job: str,
     modele: BaseModel,
     session_id: str,
@@ -7007,15 +7007,13 @@ def _demarrer_job(
     }
     JOB_INDEX[empreinte] = job_id
     _sauvegarder_jobs()
-    # Le job est persistant sur Supabase DÈS sa création : si Render redémarre
-    # (spin-down) avant la première étape accomplie, _charger_jobs_externe le
-    # retrouve et _relancer_jobs_interrompus le reprend (même identifiant,
-    # propriétaire et checkpoint) au lieu de le perdre dans la mémoire vive.
+    # Le job est persistant sur Supabase DÈS sa création, SYNCHRONEMENT : un
+    # redémarrage Render (spin-down) immédiat ne peut pas le perdre avant la
+    # première étape accomplie. _charger_jobs_externe le retrouve ensuite, et
+    # _relancer_jobs_interrompus le reprend (même identifiant, propriétaire,
+    # checkpoint) au lieu de le perdre dans la mémoire vive.
     if SUPABASE_URL:
-        try:
-            asyncio.get_running_loop().create_task(_sauvegarder_jobs_externe())
-        except RuntimeError:
-            pass
+        await _sauvegarder_jobs_externe()
     JOB_TASKS[job_id] = asyncio.create_task(_executer_job(job_id, fabrique, session_id))
     return job_id, False
 
@@ -7701,7 +7699,7 @@ async def lancer_job_analyser(requete: RequeteAnalyser, request: Request):
     except ErreurApp as exc:
         raise HTTPException(400, str(exc)) from exc
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "analyser", requete, session_id, lambda contexte: _produire_analyser(requete, contexte)
     )
     return _reponse_nouveau_job(request, session_id, nouveau, job_id, reused)
@@ -7714,7 +7712,7 @@ async def lancer_job_video(requete: RequeteVideo, request: Request):
     except ErreurApp as exc:
         raise HTTPException(400, str(exc)) from exc
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "video", requete, session_id,
         lambda contexte: _produire_video(requete, contexte, session_id),
     )
@@ -7729,7 +7727,7 @@ async def lancer_job_ia_video(requete: RequeteIaVideo, request: Request):
     except ErreurApp as exc:
         raise HTTPException(400, str(exc)) from exc
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "ia-video", requete, session_id,
         lambda contexte: _produire_ia_video(requete, contexte, session_id),
     )
@@ -7750,7 +7748,7 @@ async def lancer_job_montage(requete: RequeteMontage, request: Request):
             "sources avant le lancement.",
         )
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "montage", requete, session_id,
         lambda contexte: _produire_montage(requete, contexte, session_id),
     )
@@ -7767,7 +7765,7 @@ async def lancer_job_sst(requete: RequeteSst, request: Request):
     except (ErreurMontage, ErreurApp) as exc:
         raise HTTPException(400, str(exc)) from exc
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "sst", requete, session_id,
         lambda contexte: _produire_sst(requete, contexte, session_id),
     )
@@ -7788,7 +7786,7 @@ async def lancer_job_rst(requete: RequeteRst, request: Request):
     except ErreurApp as exc:
         raise HTTPException(400, str(exc)) from exc
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "rst", requete, session_id,
         lambda contexte: _produire_rst(requete, contexte, session_id),
     )
@@ -7804,7 +7802,7 @@ async def test_rst_get() -> dict[str, str]:
     )
     session_id = secrets.token_hex(24)
     SESSIONS_INTEGRATIONS[session_id] = {}
-    job_id, _ = _demarrer_job(
+    job_id, _ = await _demarrer_job(
         "rst", requete, session_id,
         lambda contexte: _produire_rst(requete, contexte, session_id),
     )
@@ -7825,7 +7823,7 @@ async def test_rst_sync() -> dict[str, Any]:
     )
     session_id = secrets.token_hex(24)
     SESSIONS_INTEGRATIONS[session_id] = {}
-    job_id, _ = _demarrer_job(
+    job_id, _ = await _demarrer_job(
         "rst", requete, session_id,
         lambda contexte: _produire_rst(requete, contexte, session_id),
     )
@@ -7878,7 +7876,7 @@ async def lancer_lot_montages(requete: RequeteLotMontages, request: Request):
             projet = projet.model_copy(
                 update={"idempotency_key": f"{requete.idempotency_key}:{index}"}
             )
-        job_id, reused = _demarrer_job(
+        job_id, reused = await _demarrer_job(
             "montage", projet, session_id,
             lambda contexte, p=projet: _produire_montage(p, contexte, session_id),
             batch_id=batch_id, batch_index=index, batch_total=total,
@@ -7905,7 +7903,7 @@ async def lancer_job_reference(requete: RequeteReference, request: Request):
     except ErreurApp as exc:
         raise HTTPException(400, str(exc)) from exc
     session_id, nouveau = _session_id(request)
-    job_id, reused = _demarrer_job(
+    job_id, reused = await _demarrer_job(
         "reference", requete, session_id, lambda contexte: _produire_reference(requete, contexte)
     )
     return _reponse_nouveau_job(request, session_id, nouveau, job_id, reused)
