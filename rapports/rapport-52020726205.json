@@ -1,0 +1,17 @@
+{
+  "run_id": 52020726205,
+  "sha_testé": "2cec6614284f36a963539128b2a71947d4739028",
+  "deployed_commit": "0377e9c8b7993b7a45d26e0e417da1dbc528f599",
+  "serveur_demarrage": "2026-12-26T22:29:09Z",
+  "timestamp_fin": "2026-12-26T23:11:20Z",
+  "job_id": "",
+  "dernier_etat": "",
+  "pourcentage": 0,
+  "erreur": "",
+  "memoire_mo": null,
+  "reprise": false,
+  "reprise_etape": "",
+  "erreurs_gemini_par_code": {},
+  "rapport_manquant": [],
+  "video_finale_produite": false
+}
