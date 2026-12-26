@@ -4539,6 +4539,155 @@ def _organiser_livraison_locale(
     return manifest
 
 
+async def _produire_rst_leger(
+    requete: "RequeteRst", contexte: "ContexteJob", session_id: str = ""
+) -> dict[str, Any]:
+    """Mode léger RsT (défaut sur Render) : une vidéo finale, simple et résiliente.
+
+    6 candidats max traités une par une, un seul ffmpeg à la fois (-threads 1,
+    720x1280), pas de contrôle qualité strict ni d'analyse de référence de style,
+    un appel Gemini par vidéo au plus (analyse de départ ; en échec on continue
+    avec les noms du script). Chaque étape est sauvegardée (checkpoint) pour
+    reprendre après un redémarrage sans recommencer.
+    """
+    try:
+        lien = normaliser_lien_tiktok(requete.lien.strip())
+    except ErreurMontage as exc:
+        raise ErreurApp(f"Lien TikTok de départ invalide : {exc}") from exc
+
+    cp = contexte.checkpoint_charger()
+    etapes = cp.get("etapes") or {}
+    reprise = str(cp.get("reprise_etape") or "")
+    dossier = Path(tempfile.mkdtemp(prefix="rst_leger_", dir=str(DOSSIER_TRAVAIL)))
+
+    # ---- Reprise : on ne refait que les étapes non accomplies ----
+    if reprise == "livraison":
+        chemin = Path(str((etapes.get("livraison") or {}).get("path") or ""))
+        if chemin and chemin.exists():
+            contexte.update(statut="delivering", progress=98, detail="Rendu déjà livré — reprise.")
+            return {"path": str(chemin)}
+        reprise = "montage"
+    if reprise == "montage":
+        chemin = Path(str((etapes.get("montage") or {}).get("path") or ""))
+        if chemin and chemin.exists():
+            contexte.update(statut="delivering", progress=90, detail="Montage déjà fait — livraison.")
+            return await _livrer_leger(chemin, contexte, session_id)
+        reprise = "decouverte"
+
+    # ---- Étape 1 : analyse légère (un appel Gemini max) ----
+    if reprise not in {"decouverte", "montage", "livraison"}:
+        contexte.update(statut="analysing", progress=4, detail="Analyse légère de la vidéo de départ")
+        noms: list[str] = []
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=75, connect=15)
+        ) as session:
+            sujet, erreur = await _analyser_video_rst_complete(session, lien, dossier, 3)
+        if sujet:
+            noms = list(sujet.get("vehicules") or []) or (
+                [str(sujet.get("sujet") or "").strip()] if sujet.get("sujet") else []
+            )
+        if not noms:
+            # L'appel Gemini a échoué ou n'a rien donné : on continue avec les noms du
+            # script (mots-clés de la légende), sans rien bloquer.
+            legende = str((etapes.get("analyse") or {}).get("legende") or "")
+            noms = _extraire_mots_cles_rst(legende, limite=3) or ["vidéo"]
+        noms = _deduplique_noms_distincts([str(n).strip() for n in noms], limite=3)
+        contexte.checkpoint_sauvegarder("analyse", {"noms": noms, "legende": legende})
+
+    # ---- Étape 2 : découverte de liens (6 candidats max) ----
+    liens: list[str] = []
+    if reprise not in {"montage", "livraison"}:
+        contexte.update(statut="searching", progress=20, detail="Découverte des vidéos candidates")
+        noms = list((etapes.get("analyse") or {}).get("noms") or []) or ["vidéo"]
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=75, connect=15)
+        ) as session:
+            for nom in noms[: RST_MODE_LEVER_CANDIDATES_MAX]:
+                if len(liens) >= RST_MODE_LEVER_CANDIDATES_MAX:
+                    break
+                decouverts = await _decouvrir_urlebird(session, requete=nom, limite=6)
+                for lien_v in decouverts:
+                    if lien_v not in liens:
+                        liens.append(lien_v)
+                    if len(liens) >= RST_MODE_LEVER_CANDIDATES_MAX:
+                        break
+        contexte.checkpoint_sauvegarder("decouverte", {"liens": liens})
+    else:
+        liens = list((etapes.get("decouverte") or {}).get("liens") or [])
+    if not liens:
+        raise ErreurApp("Aucune vidéo candidate trouvée pour le mode léger.")
+
+    # ---- Étape 3 : téléchargement + montage léger (un ffmpeg à la fois) ----
+    if reprise not in {"livraison"}:
+        contexte.update(statut="editing", progress=40, detail="Téléchargement et montage léger")
+        bruts: list[Path] = []
+        normalises: list[Path] = []
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=120, connect=15)
+        ) as session:
+            for i, lien_v in enumerate(liens):
+                if contexte.annule():
+                    raise TravailAnnule("Travail annulé.")
+                brut = dossier / f"brut_{i}.mp4"
+                try:
+                    await _telecharger_fichier(session, lien_v, brut)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[RsT léger] téléchargement échoué %s : %s", lien_v, exc)
+                    continue
+                # Un seul plan de 5 s, 720x1280, threads 1 — rien bloquant.
+                norm = dossier / f"plan_{i}.mp4"
+                commande = [
+                    "ffmpeg", "-y", "-ss", "0", "-i", str(brut),
+                    "-t", str(RST_MODE_LEVER_DUREE_PLAN),
+                    "-vf", "scale=720:1280:force_original_aspect_ratio=increase,"
+                           "crop=720:1280,fps=24",
+                    "-an", "-c:v", "libx264", "-preset", CONFIG.preset_export,
+                    "-pix_fmt", "yuv420p", "-threads", "1", str(norm),
+                ]
+                try:
+                    await executer_commande(
+                        commande, etape="normalisation légère",
+                        timeout=CONFIG.delai_ffmpeg, sortie_attendue=norm,
+                    )
+                except ErreurMontage as exc:
+                    logger.warning("[RsT léger] normalisation échouée %s : %s", brut, exc)
+                    continue
+                normalises.append(norm)
+                contexte.checkpoint_sauvegarder("decouverte", {"liens": liens, "normalises": [str(n) for n in normalises]})
+        if not normalises:
+            raise ErreurApp("Aucune vidéo candidate exploitable en mode léger.")
+        try:
+            chemin = await _assembler_clips(normalises, dossier)
+        except ErreurMontage as exc:
+            raise ErreurApp(f"Assemblage échoué en mode léger : {exc}") from exc
+        contexte.checkpoint_sauvegarder("montage", {"path": str(chemin)})
+    else:
+        chemin = Path(str((etapes.get("montage") or {}).get("path") or ""))
+
+    # ---- Étape 4 : livraison ----
+    return await _livrer_leger(chemin, contexte, session_id)
+
+
+async def _livrer_leger(chemin: Path, contexte: "ContexteJob", session_id: str) -> dict[str, Any]:
+    """Livre le mp4 léger (disque + Drive + Supabase) et sauvegarde le checkpoint."""
+    contexte.update(statut="delivering", progress=90, detail="Livraison du rendu léger")
+    cible = DOSSIER_VIDEOS / f"{uuid.uuid4().hex}.mp4"
+    shutil.copyfile(chemin, cible)
+    contexte.checkpoint_sauvegarder("livraison", {"path": str(cible)})
+    try:
+        contexte.update(statut="delivering", progress=95, detail="Sauvegarde sur Drive")
+        await _sauvegarde_auto_drive(contexte, session_id, cible)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[RsT léger] Drive échoué (le rendu reste disque) : %s", exc)
+    if SUPABASE_URL:
+        try:
+            await _supabase_televerser(f"videos/{cible.name}", cible.read_bytes())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[RsT léger] Supabase échoué : %s", exc)
+    contexte.update(statut="completed", progress=100, detail="Vidéo légère livrée")
+    return {"path": str(cible)}
+
+
 async def _produire_rst(
     requete: "RequeteRst", contexte: "ContexteJob", session_id: str = ""
 ) -> dict[str, Any]:
@@ -4554,6 +4703,9 @@ async def _produire_rst(
         raise ErreurApp(f"Lien TikTok de départ invalide : {exc}") from exc
 
     nombre_noms = borner_nombre_noms_rst(requete.nombre_noms)
+    # Mode léger (défaut sur Render) : pipeline minimal pour sortir une vidéo finale.
+    if _MODE_LEVER:
+        return await _produire_rst_leger(requete, contexte, session_id)
     # Trace des recherches qui n'ont rien donné : sert à expliquer un échec sans rien inventer.
     echecs_recherche: list[str] = []
 
@@ -6207,6 +6359,15 @@ _DEMARRAGE_SERVEUR_UNIX: float = time.time()
 # Décompte des erreurs Gemini par code (HTTP xxx / timeout / réseau-inconnu), pour le
 # rapport de test. Compté à chaque échec observé, sans aucune clé ni détail sensible.
 ERREURS_GEMINI_PAR_CODE: dict[str, int] = {}
+
+# Mode léger : activé par défaut sur Render (SUPABASE_URL présent). Pipeline minimal
+# pour produire une vidéo finale : 6 candidates max, un seul ffmpeg (-threads 1,
+# 720x1280), pas de contrôle qualité strict ni d'analyse de référence de style, un
+# appel Gemini par vidéo au plus. Chaque étape est sauvegardée pour reprendre après
+# un redémarrage sans recommencer.
+_MODE_LEVER = bool(SUPABASE_URL)
+RST_MODE_LEVER_CANDIDATES_MAX = 6
+RST_MODE_LEVER_DUREE_PLAN = 5.0
 
 
 def _notifier_erreur_gemini_code(code: str) -> None:
