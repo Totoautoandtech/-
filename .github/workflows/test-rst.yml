@@ -53,12 +53,12 @@ jobs:
           echo "Le site ne répond pas après 5 minutes (déploiement en échec ou service arrêté)."
           exit 1
 
-      - name: Attendre que Render serve le commit testé (15 min max)
+      - name: Attendre que Render serve le commit testé (20 min max)
         run: |
           SHA_TESTE="${{ github.sha }}"
           echo "Commit testé : $SHA_TESTE"
           DEBUT=$(date +%s)
-          LIMITE=900
+          LIMITE=1200
           while :; do
             NOUVEAU=$(( $(date +%s) - DEBUT ))
             if [ "$NOUVEAU" -ge "$LIMITE" ]; then
@@ -66,7 +66,7 @@ jobs:
               echo "Commit attendu : $SHA_TESTE"
               curl -s --connect-timeout 30 --max-time 60 "$SITE/api/sante" > /tmp/sante.json || true
               echo "--- /api/sante courant : ---"; cat /tmp/sante.json 2>/dev/null; echo
-              echo "Erreur : le commit testé n'est pas encore déployé sur Render après 15 min."
+              echo "Erreur : le commit testé n'est pas encore déployé sur Render après 20 min."
               exit 1
             fi
             curl -s --connect-timeout 30 --max-time 60 "$SITE/api/sante" > /tmp/sante.json || true
@@ -105,10 +105,10 @@ jobs:
           trap 'cp /tmp/job_last.json /tmp/job_result.json 2>/dev/null || true' EXIT
           # /tmp/job_last.json stocke le dernier état reçu ; sur 404 « Travail
           # introuvable », on échoue immédiatement et on affiche ce dernier état.
-          # Arrêts en échec : (1) 35 min écoulées ; (2) progression inchangée
+          # Arrêts en échec : (1) 30 min écoulées ; (2) progression inchangée
           # pendant 10 min. Le script se coupe avant la limite GitHub de 45 min.
           DEBUT=$(date +%s)
-          LIMITE=2100
+          LIMITE=1800
           PROGRESS_PRECEDENT=""
           DERNIER_CHANGEMENT=$(date +%s)
           etat_arrete() {
@@ -119,9 +119,9 @@ jobs:
           while :; do
             NOUVEAU=$(( $(date +%s) - DEBUT ))
             if [ "$NOUVEAU" -ge "$LIMITE" ]; then
-              echo "=== LIMITE DE TEST DÉPASSÉE (35 min) — arrêt en échec ==="
+              echo "=== LIMITE DE TEST DÉPASSÉE (30 min) — arrêt en échec ==="
               etat_arrete
-              echo "Erreur : le test a dépassé 35 min sans terminer. Dernier état affiché ci-dessus."
+              echo "Erreur : le test a dépassé 30 min sans terminer. Dernier état affiché ci-dessus."
               exit 1
             fi
             SINCE=$(( $(date +%s) - DERNIER_CHANGEMENT ))
