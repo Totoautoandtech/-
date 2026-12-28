@@ -4565,7 +4565,7 @@ async def _produire_rst_leger(
         chemin = Path(str((etapes.get("livraison") or {}).get("path") or ""))
         if chemin and chemin.exists():
             contexte.update(statut="delivering", progress=98, detail="Rendu déjà livré — reprise.")
-            return {"path": str(chemin)}
+            return {"path": str(chemin), "url": f"/videos/{chemin.name}"}
         reprise = "montage"
     if reprise == "montage":
         chemin = Path(str((etapes.get("montage") or {}).get("path") or ""))
@@ -4590,27 +4590,45 @@ async def _produire_rst_leger(
         if not noms:
             # L'appel Gemini a échoué ou n'a rien donné : on continue avec les noms du
             # script (mots-clés de la légende), sans rien bloquer.
-            noms = _extraire_mots_cles_rst(legende, limite=3) or ["vidéo"]
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as session:
+                    legende = str((await _donnees_tikwm(session, "/", {"url": lien})).get("title") or legende)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[RsT léger] légende indisponible : %s", exc)
+            noms = _extraire_mots_cles_rst(legende, limite=3)
+            if not noms:
+                raise ErreurApp("Sujet introuvable : ni l'analyse ni la légende n'ont donné de mot-clé.")
         noms = _deduplique_noms_distincts([str(n).strip() for n in noms], limite=3)
         contexte.checkpoint_sauvegarder("analyse", {"noms": noms, "legende": legende})
 
-    # ---- Étape 2 : découverte de liens (6 candidats max) ----
+    # ---- Étape 2 : recherche TikWM (6 candidats max), liens mp4 directs ----
     liens: list[str] = []
     if reprise not in {"montage", "livraison"}:
-        contexte.update(statut="searching", progress=20, detail="Découverte des vidéos candidates")
-        noms = list((etapes.get("analyse") or {}).get("noms") or []) or ["vidéo"]
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=75, connect=15)
-        ) as session:
-            for nom in noms[: RST_MODE_LEVER_CANDIDATES_MAX]:
+        contexte.update(statut="searching", progress=20, detail="Recherche des vidéos candidates")
+        noms = list((contexte.checkpoint_charger().get("etapes") or {}).get("analyse", {}).get("noms") or [])
+        quota = max(2, -(-RST_MODE_LEVER_CANDIDATES_MAX // max(1, len(noms))))
+        erreurs: list[str] = []
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=75, connect=15)) as session:
+            for nom in noms:
+                try:
+                    await asyncio.sleep(1.0)
+                    donnees = await _donnees_tikwm(session, "/feed/search", {"keywords": nom, "count": "10"})
+                except (ErreurApp, ErreurTikwm403, ErreurTikwm429) as exc:
+                    erreurs.append(str(exc))
+                    continue
+                pris = 0
+                for video in donnees.get("videos") or []:
+                    direct = video.get("play") or video.get("wmplay")
+                    if not direct or f"/video/{video.get('video_id')}" in lien or direct in liens:
+                        continue
+                    liens.append(direct)
+                    pris += 1
+                    if pris >= quota or len(liens) >= RST_MODE_LEVER_CANDIDATES_MAX:
+                        break
                 if len(liens) >= RST_MODE_LEVER_CANDIDATES_MAX:
                     break
-                decouverts = await _decouvrir_urlebird(session, requete=nom, limite=6)
-                for lien_v in decouverts:
-                    if lien_v not in liens:
-                        liens.append(lien_v)
-                    if len(liens) >= RST_MODE_LEVER_CANDIDATES_MAX:
-                        break
+        if not liens and erreurs:
+            raise ErreurApp("Recherche TikWM impossible : " + erreurs[0])
         contexte.checkpoint_sauvegarder("decouverte", {"liens": liens})
     else:
         liens = list((etapes.get("decouverte") or {}).get("liens") or [])
@@ -4640,7 +4658,7 @@ async def _produire_rst_leger(
                     "ffmpeg", "-y", "-ss", "0", "-i", str(brut),
                     "-t", str(RST_MODE_LEVER_DUREE_PLAN),
                     "-vf", "scale=720:1280:force_original_aspect_ratio=increase,"
-                           "crop=720:1280,fps=24",
+                           "crop=720:1280,fps=24,setsar=1",
                     "-an", "-c:v", "libx264", "-preset", CONFIG.preset_export,
                     "-pix_fmt", "yuv420p", "-threads", "1", str(norm),
                 ]
@@ -4685,7 +4703,7 @@ async def _livrer_leger(chemin: Path, contexte: "ContexteJob", session_id: str) 
         except Exception as exc:  # noqa: BLE001
             logger.warning("[RsT léger] Supabase échoué : %s", exc)
     contexte.update(statut="completed", progress=100, detail="Vidéo légère livrée")
-    return {"path": str(cible)}
+    return {"path": str(cible), "url": f"/videos/{cible.name}"}
 
 
 async def _produire_rst(

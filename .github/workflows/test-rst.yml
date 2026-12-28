@@ -150,6 +150,13 @@ jobs:
             case "$LIGNE" in completed*|failed*|cancelled*) break;; esac
           done
           cp /tmp/job_last.json /tmp/job_result.json
+          URL=$(python3 -c "import json; d=json.load(open('/tmp/job_last.json')); print(d.get('url','') if d.get('status')=='completed' else '')")
+          if [ -z "$URL" ]; then
+            echo "=== PAS DE VIDÉO ==="; etat_arrete; exit 1
+          fi
+          curl -sf -o /tmp/video.mp4 "$SITE$URL"
+          head -c 12 /tmp/video.mp4 | grep -q ftyp || { echo "Vidéo illisible"; exit 1; }
+          echo "VIDÉO : $SITE$URL" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Rapport (toujours)
         if: always()
@@ -159,7 +166,7 @@ jobs:
           RUN_ID="${{ github.run_id }}"
           echo "Génération du rapport (run $RUN_ID)…"
           if [ -n "$JOB_ID" ]; then
-            curl -s --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID" > /tmp/job_final.json 2>/dev/null || true
+            curl -s -b /tmp/cookies.txt --connect-timeout 30 --max-time 60 "$SITE/api/jobs/$JOB_ID" > /tmp/job_final.json 2>/dev/null || true
           fi
           curl -s --connect-timeout 30 --max-time 60 "$SITE/api/sante" > /tmp/sante.json 2>/dev/null || true
 
@@ -175,7 +182,8 @@ jobs:
             git checkout -q -b rapports-rst origin/main 2>/dev/null || git checkout -q -b rapports-rst
           fi
           mkdir -p rapports
-          python3 scripts/rapport_rst.py "$SHA_TESTE" "$JOB_ID" /tmp/job_final.json /tmp/sante.json /tmp/job_result.json "$RUN_ID" > "rapports/rapport-$RUN_ID.json" 2>/tmp/rapport.err || { echo "Échec génération rapport :"; cat /tmp/rapport.err; exit 1; }
+          git show origin/main:scripts/rapport_rst.py > /tmp/rapport_rst.py
+          python3 /tmp/rapport_rst.py "$SHA_TESTE" "$JOB_ID" /tmp/job_final.json /tmp/sante.json /tmp/job_result.json "$RUN_ID" > "rapports/rapport-$RUN_ID.json" 2>/tmp/rapport.err || { echo "Échec génération rapport :"; cat /tmp/rapport.err; exit 1; }
           echo "--- rapport ---"; cat "rapports/rapport-$RUN_ID.json"
           git add "rapports/rapport-$RUN_ID.json"
           if git diff --cached --quiet; then

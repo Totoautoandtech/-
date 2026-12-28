@@ -4296,8 +4296,9 @@ def test_mode_leger_rst_produit_une_video_simulee(nettoyer_etat, monkeypatch):
     async def _analyse(session, url, dossier, nombre):
         return {"vehicules": ["voiture"], "sujet": "voiture"}, None
 
-    async def _decouv(session, *, auteur="", requete="", limite=20):
-        return ["https://v1.test/video", "https://v2.test/video"]
+    async def _tikwm(session, chemin, params):
+        return {"videos": [{"video_id": "1", "play": "https://v1.test/a.mp4"},
+                           {"video_id": "2", "play": "https://v2.test/b.mp4"}]}
 
     async def _telecharger(session, url, destination):
         destination.write_bytes(b"brut")
@@ -4319,7 +4320,7 @@ def test_mode_leger_rst_produit_une_video_simulee(nettoyer_etat, monkeypatch):
         return False
 
     monkeypatch.setattr(appmod, "_analyser_video_rst_complete", _analyse)
-    monkeypatch.setattr(appmod, "_decouvrir_urlebird", _decouv)
+    monkeypatch.setattr(appmod, "_donnees_tikwm", _tikwm)
     monkeypatch.setattr(appmod, "_telecharger_fichier", _telecharger)
     monkeypatch.setattr(appmod, "executer_commande", _exec)
     monkeypatch.setattr(appmod, "_assembler_clips", _assembler)
@@ -4337,6 +4338,7 @@ def test_mode_leger_rst_produit_une_video_simulee(nettoyer_etat, monkeypatch):
 
     resultat = asyncio.run(_lancer())
     assert "path" in resultat
+    assert resultat["url"].startswith("/videos/")
     assert Path(resultat["path"]).exists(), "le mp4 final doit exister"
     cp = contexte.checkpoint_charger()
     assert cp.get("reprise_etape") == "livraison", "le checkpoint de livraison doit être enregistré"
