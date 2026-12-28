@@ -4603,6 +4603,7 @@ async def _produire_rst_leger(
 
     # ---- Étape 2 : recherche TikWM (6 candidats max), liens mp4 directs ----
     liens: list[str] = []
+    etiquettes: dict[str, str] = dict((etapes.get("decouverte") or {}).get("etiquettes") or {})
     if reprise not in {"montage", "livraison"}:
         contexte.update(statut="searching", progress=20, detail="Recherche des vidéos candidates")
         noms = list((contexte.checkpoint_charger().get("etapes") or {}).get("analyse", {}).get("noms") or [])
@@ -4622,6 +4623,7 @@ async def _produire_rst_leger(
                     if not direct or f"/video/{video.get('video_id')}" in lien or direct in liens:
                         continue
                     liens.append(direct)
+                    etiquettes[direct] = nom
                     pris += 1
                     if pris >= quota or len(liens) >= RST_MODE_LEVER_CANDIDATES_MAX:
                         break
@@ -4629,7 +4631,7 @@ async def _produire_rst_leger(
                     break
         if not liens and erreurs:
             raise ErreurApp("Recherche TikWM impossible : " + erreurs[0])
-        contexte.checkpoint_sauvegarder("decouverte", {"liens": liens})
+        contexte.checkpoint_sauvegarder("decouverte", {"liens": liens, "etiquettes": etiquettes})
     else:
         liens = list((etapes.get("decouverte") or {}).get("liens") or [])
     if not liens:
@@ -4654,11 +4656,18 @@ async def _produire_rst_leger(
                     continue
                 # Un seul plan de 5 s, 720x1280, threads 1 — rien bloquant.
                 norm = dossier / f"plan_{i}.mp4"
+                filtre = ("scale=720:1280:force_original_aspect_ratio=increase,"
+                          "crop=720:1280,fps=24,setsar=1")
+                if etiquettes.get(lien_v):
+                    texte = dossier / f"nom_{i}.txt"
+                    texte.write_text(etiquettes[lien_v].upper()[:28], encoding="utf-8")
+                    filtre += (f",drawtext=fontfile={_police()}:textfile={texte}:expansion=none:"
+                               "fontsize=48:fontcolor=white:borderw=4:bordercolor=black:"
+                               "x=(w-text_w)/2:y=170")
                 commande = [
-                    "ffmpeg", "-y", "-ss", "0", "-i", str(brut),
+                    "ffmpeg", "-y", "-ss", "1", "-i", str(brut),
                     "-t", str(RST_MODE_LEVER_DUREE_PLAN),
-                    "-vf", "scale=720:1280:force_original_aspect_ratio=increase,"
-                           "crop=720:1280,fps=24,setsar=1",
+                    "-vf", filtre,
                     "-an", "-c:v", "libx264", "-preset", CONFIG.preset_export,
                     "-pix_fmt", "yuv420p", "-threads", "1", str(norm),
                 ]
@@ -4671,13 +4680,28 @@ async def _produire_rst_leger(
                     logger.warning("[RsT léger] normalisation échouée %s : %s", brut, exc)
                     continue
                 normalises.append(norm)
-                contexte.checkpoint_sauvegarder("decouverte", {"liens": liens, "normalises": [str(n) for n in normalises]})
+                contexte.checkpoint_sauvegarder("decouverte", {"liens": liens, "etiquettes": etiquettes, "normalises": [str(n) for n in normalises]})
         if not normalises:
             raise ErreurApp("Aucune vidéo candidate exploitable en mode léger.")
         try:
             chemin = await _assembler_clips(normalises, dossier)
         except ErreurMontage as exc:
             raise ErreurApp(f"Assemblage échoué en mode léger : {exc}") from exc
+        try:
+            contexte.update(statut="editing", progress=85, detail="Ajout du son de la vidéo de départ")
+            source = dossier / "source.mp4"
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120, connect=15)) as session:
+                await _telecharger_fichier(session, await _resoudre_video_tiktok(session, lien), source)
+            sonore = dossier / "sonore.mp4"
+            await executer_commande(
+                ["ffmpeg", "-y", "-i", str(chemin), "-stream_loop", "-1", "-i", str(source),
+                 "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                 "-t", str(len(normalises) * RST_MODE_LEVER_DUREE_PLAN), str(sonore)],
+                etape="ajout du son", timeout=CONFIG.delai_ffmpeg, sortie_attendue=sonore,
+            )
+            chemin = sonore
+        except (ErreurApp, ErreurMontage, ErreurTikwm403, ErreurTikwm429) as exc:
+            logger.warning("[RsT léger] son indisponible, rendu muet : %s", exc)
         contexte.checkpoint_sauvegarder("montage", {"path": str(chemin)})
     else:
         chemin = Path(str((etapes.get("montage") or {}).get("path") or ""))
@@ -6395,7 +6419,7 @@ def _mode_leger_actif() -> bool:
 
 _MODE_LEVER = _mode_leger_actif()
 RST_MODE_LEVER_CANDIDATES_MAX = 6
-RST_MODE_LEVER_DUREE_PLAN = 5.0
+RST_MODE_LEVER_DUREE_PLAN = 3.0
 
 
 def _notifier_erreur_gemini_code(code: str) -> None:

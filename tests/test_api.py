@@ -4321,6 +4321,11 @@ def test_mode_leger_rst_produit_une_video_simulee(nettoyer_etat, monkeypatch):
 
     monkeypatch.setattr(appmod, "_analyser_video_rst_complete", _analyse)
     monkeypatch.setattr(appmod, "_donnees_tikwm", _tikwm)
+
+    async def _resoudre(session, url):
+        return "https://v1.test/source.mp4"
+
+    monkeypatch.setattr(appmod, "_resoudre_video_tiktok", _resoudre)
     monkeypatch.setattr(appmod, "_telecharger_fichier", _telecharger)
     monkeypatch.setattr(appmod, "executer_commande", _exec)
     monkeypatch.setattr(appmod, "_assembler_clips", _assembler)
