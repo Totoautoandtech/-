@@ -1,0 +1,21 @@
+{
+  "run_id": 52380000746,
+  "sha_testé": "4a72c03e213e3d0a1b26e299d6e61be47e31fb93",
+  "deployed_commit": "4a72c03e213e3d0a1b26e299d6e61be47e31fb93",
+  "serveur_demarrage": "2026-12-28T20:33:54Z",
+  "timestamp_fin": "2026-12-28T20:37:58Z",
+  "job_id": "2b675b98d2df473099a40ab01f121782",
+  "dernier_etat": "completed",
+  "pourcentage": 100,
+  "erreur": "Travail terminé",
+  "memoire_mo": 100.0,
+  "reprise": true,
+  "reprise_etape": "livraison",
+  "erreurs_gemini_par_code": {
+    "timeout": 1
+  },
+  "rapport_manquant": [
+    "memoire_mo_du_job"
+  ],
+  "video_finale_produite": true
+}
