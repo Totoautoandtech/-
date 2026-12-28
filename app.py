@@ -4578,6 +4578,7 @@ async def _produire_rst_leger(
     if reprise not in {"decouverte", "montage", "livraison"}:
         contexte.update(statut="analysing", progress=4, detail="Analyse légère de la vidéo de départ")
         noms: list[str] = []
+        legende = str((etapes.get("analyse") or {}).get("legende") or "")
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=75, connect=15)
         ) as session:
@@ -4589,7 +4590,6 @@ async def _produire_rst_leger(
         if not noms:
             # L'appel Gemini a échoué ou n'a rien donné : on continue avec les noms du
             # script (mots-clés de la légende), sans rien bloquer.
-            legende = str((etapes.get("analyse") or {}).get("legende") or "")
             noms = _extraire_mots_cles_rst(legende, limite=3) or ["vidéo"]
         noms = _deduplique_noms_distincts([str(n).strip() for n in noms], limite=3)
         contexte.checkpoint_sauvegarder("analyse", {"noms": noms, "legende": legende})
@@ -6360,12 +6360,22 @@ _DEMARRAGE_SERVEUR_UNIX: float = time.time()
 # rapport de test. Compté à chaque échec observé, sans aucune clé ni détail sensible.
 ERREURS_GEMINI_PAR_CODE: dict[str, int] = {}
 
-# Mode léger : activé par défaut sur Render (SUPABASE_URL présent). Pipeline minimal
-# pour produire une vidéo finale : 6 candidates max, un seul ffmpeg (-threads 1,
-# 720x1280), pas de contrôle qualité strict ni d'analyse de référence de style, un
-# appel Gemini par vidéo au plus. Chaque étape est sauvegardée pour reprendre après
-# un redémarrage sans recommencer.
-_MODE_LEVER = bool(SUPABASE_URL)
+# Mode léger : activé sur Render (variable RENDER ou RENDER_GIT_COMMIT fournie par
+# l'hébergeur). Pipeline minimal pour produire une vidéo finale : 6 candidates max,
+# un seul ffmpeg (-threads 1, 720x1280), pas de contrôle qualité strict ni d'analyse
+# de référence de style, un appel Gemini par vidéo au plus. Chaque étape est
+# sauvegardée pour reprendre après un redémarrage sans recommencer.
+# RST_MODE_LEGER=1 / =0 force l'état, sinon détection Render.
+def _mode_leger_actif() -> bool:
+    force = os.environ.get("RST_MODE_LEGER", "").strip()
+    if force == "1":
+        return True
+    if force == "0":
+        return False
+    return bool(os.environ.get("RENDER") or os.environ.get("RENDER_GIT_COMMIT"))
+
+
+_MODE_LEVER = _mode_leger_actif()
 RST_MODE_LEVER_CANDIDATES_MAX = 6
 RST_MODE_LEVER_DUREE_PLAN = 5.0
 
@@ -7248,6 +7258,10 @@ async def sante() -> dict[str, Any]:
             datetime.fromtimestamp(_DEMARRAGE_SERVEUR_UNIX, tz=timezone.utc)
             .strftime("%Y-%m-%dT%H:%M:%SZ")
         ),
+        # Mode léger : état actuel (force RST_MODE_LEGER sinon détection Render).
+        "mode_leger": _MODE_LEVER,
+        "render": bool(os.environ.get("RENDER") or os.environ.get("RENDER_GIT_COMMIT")),
+        "rst_mode_leger_force": os.environ.get("RST_MODE_LEGER", "").strip(),
     }
 
 

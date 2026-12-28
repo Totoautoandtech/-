@@ -4287,3 +4287,56 @@ def test_reprise_job_conserve_identifiant_proprietaire_et_checkpoints(
     assert app.JOBS[identifiant]["owner"] == owner
 
     app._fichier_jobs().unlink(missing_ok=True)
+
+
+def test_mode_leger_rst_produit_une_video_simulee(nettoyer_etat, monkeypatch):
+    """Le mode léger RsT produit un mp4 simulé et sauvegarde le checkpoint (appels simulés)."""
+    import app as appmod
+
+    async def _analyse(session, url, dossier, nombre):
+        return {"vehicules": ["voiture"], "sujet": "voiture"}, None
+
+    async def _decouv(session, *, auteur="", requete="", limite=20):
+        return ["https://v1.test/video", "https://v2.test/video"]
+
+    async def _telecharger(session, url, destination):
+        destination.write_bytes(b"brut")
+
+    async def _exec(commande, *, etape, timeout, sortie_attendue=None):
+        if sortie_attendue:
+            sortie_attendue.write_bytes(b"plan")
+        return b"", b""
+
+    async def _assembler(normalises, dossier):
+        p = dossier / "final.mp4"
+        p.write_bytes(b"final")
+        return p
+
+    async def _drive(*_args, **_kwargs):
+        return {}
+
+    async def _supabase(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(appmod, "_analyser_video_rst_complete", _analyse)
+    monkeypatch.setattr(appmod, "_decouvrir_urlebird", _decouv)
+    monkeypatch.setattr(appmod, "_telecharger_fichier", _telecharger)
+    monkeypatch.setattr(appmod, "executer_commande", _exec)
+    monkeypatch.setattr(appmod, "_assembler_clips", _assembler)
+    monkeypatch.setattr(appmod, "_sauvegarde_auto_drive", _drive)
+    monkeypatch.setattr(appmod, "_supabase_televerser", _supabase)
+
+    class _Req:
+        lien = "https://www.tiktok.com/@test/video/123"
+
+    job = {"job_id": "x" * 32, "status": "queued", "progress": 0, "detail": ""}
+    contexte = appmod.ContexteJob("x" * 32, job)
+
+    async def _lancer():
+        return await appmod._produire_rst_leger(_Req(), contexte, "session-test")
+
+    resultat = asyncio.run(_lancer())
+    assert "path" in resultat
+    assert Path(resultat["path"]).exists(), "le mp4 final doit exister"
+    cp = contexte.checkpoint_charger()
+    assert cp.get("reprise_etape") == "livraison", "le checkpoint de livraison doit être enregistré"
